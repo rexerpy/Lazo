@@ -1,0 +1,21 @@
+#pragma once
+
+#define IDI_APP 101
+
+#define IDC_HEADER_STATUS 1000
+#define IDC_PRIMARY 1001
+#define IDC_SECONDARY 1002
+#define IDC_LEFT 1003
+#define IDC_RIGHT 1004
+#define IDC_ADDRESS 1005
+#define IDC_PORT 1006
+#define IDC_START 1007
+#define IDC_STATUS 1008
+#define IDC_FILE_STATUS 1009
+#define IDC_PROGRESS 1010
+#define IDC_CONTROL_STATE 1011
+#define IDC_LATENCY 1012
+#define IDC_LOG 1013
+
+#define ID_TRAY_OPEN 1101
+#define ID_TRAY_EXIT 1102

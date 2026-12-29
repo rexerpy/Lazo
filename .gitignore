@@ -1,0 +1,12 @@
+build/
+.vs/
+.vscode/
+*.exe
+*.ilk
+*.obj
+*.pdb
+*.suo
+*.user
+lazo_native.ini
+Thumbs.db
+Desktop.ini
