@@ -60,3 +60,7 @@ Copia texto, archivos o carpetas normalmente en una PC y pégalos con `Ctrl+V` e
 Al cerrar la ventana, Lazo sigue funcionando en la bandeja. Para cerrarlo por completo, usa **Salir** en el menú del icono.
 
 La configuración se guarda en `lazo_native.ini`, junto al ejecutable. Ese archivo es local y no se incluye en Git.
+
+## Licencia
+
+Este proyecto se distribuye bajo la licencia MIT. Consulta [LICENSE](LICENSE).
