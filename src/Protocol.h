@@ -13,6 +13,9 @@ inline constexpr std::uint32_t MaxClipboardBytes = 2 * 1024 * 1024;
 inline constexpr std::uint32_t MaxManifestBytes = 8 * 1024 * 1024;
 inline constexpr std::uint32_t MaxFileChunkBytes = 64 * 1024;
 inline constexpr std::uint32_t MaxFrameBytes = MaxManifestBytes + MaxFileChunkBytes;
+// Ping payloads are echoed unchanged, including by v1 peers before flow control.
+inline constexpr std::uint64_t MotionProbe = std::uint64_t{1} << 63;
+inline constexpr std::uint8_t UdpMouseFeature = 1;
 
 enum class MessageType : std::uint16_t {
     Hello = 1,
@@ -28,6 +31,8 @@ enum class MessageType : std::uint16_t {
     FileData = 11,
     FileRequest = 12,
     FileCancel = 13,
+    MouseSession = 14,
+    MousePosition = 15,
 };
 
 struct Screen {
@@ -73,8 +78,8 @@ private:
     std::size_t offset_ = 0;
 };
 
-std::vector<std::uint8_t> makeHello(bool primary, const Screen& screen);
-bool parseHello(const Frame& frame, bool& primary, Screen& screen);
+std::vector<std::uint8_t> makeHello(bool primary, const Screen& screen, std::uint8_t features = 0);
+bool parseHello(const Frame& frame, bool& primary, Screen& screen, std::uint8_t* features = nullptr);
 std::vector<std::uint8_t> makeMouseMove(std::int32_t x, std::int32_t y);
 bool parseMouseMove(const Frame& frame, std::int32_t& x, std::int32_t& y);
 std::vector<std::uint8_t> makeMouseButton(std::uint8_t button, bool down);

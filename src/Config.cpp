@@ -25,6 +25,7 @@ Config loadConfig() {
     }
     config.primary = GetPrivateProfileIntW(L"Lazo", L"Host", 1, path.c_str()) != 0;
     config.secondaryRight = GetPrivateProfileIntW(L"Lazo", L"Right", 1, path.c_str()) != 0;
+    config.listenIPv6 = GetPrivateProfileIntW(L"Lazo", L"ListenIPv6", 0, path.c_str()) != 0;
     config.shareClipboard = GetPrivateProfileIntW(L"Lazo", L"ShareClipboard", 1, path.c_str()) != 0;
     return config;
 }
@@ -33,6 +34,7 @@ void saveConfig(const Config& config) {
     const std::wstring path = configPath();
     WritePrivateProfileStringW(L"Lazo", L"Host", config.primary ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Lazo", L"Right", config.secondaryRight ? L"1" : L"0", path.c_str());
+    WritePrivateProfileStringW(L"Lazo", L"ListenIPv6", config.listenIPv6 ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Lazo", L"ShareClipboard", config.shareClipboard ? L"1" : L"0", path.c_str());
     WritePrivateProfileStringW(L"Lazo", L"Address", config.address.c_str(), path.c_str());
     const std::wstring port = std::to_wstring(config.port);

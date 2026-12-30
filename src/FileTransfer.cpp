@@ -7,6 +7,7 @@
 #include <cwctype>
 #include <fstream>
 #include <limits>
+#include <set>
 #include <stdexcept>
 
 #include <windows.h>
@@ -185,7 +186,7 @@ private:
 
 class VirtualStream final : public IStream {
 public:
-    VirtualStream(std::shared_ptr<FileTransfer> manager, std::uint64_t id, std::uint32_t index,
+    VirtualStream(std::weak_ptr<FileTransfer> manager, std::uint64_t id, std::uint32_t index,
                   std::uint64_t size, std::uint64_t position = 0)
         : manager_(std::move(manager)), id_(id), index_(index), size_(size), position_(position) {}
 
@@ -215,38 +216,51 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Read(void* output, ULONG bytes, ULONG* read) override {
+        if (read) {
+            *read = 0;
+        }
         if (!output && bytes != 0) {
             return E_POINTER;
+        }
+        if (!bytes) {
+            return S_OK;
+        }
+        if (position_ == size_) {
+            return S_FALSE;
+        }
+        auto manager = manager_.lock();
+        if (!manager || !manager->available(id_)) {
+            return STG_E_READFAULT;
         }
         ULONG total = 0;
         auto* destination = static_cast<std::uint8_t*>(output);
         while (total < bytes && position_ < size_) {
-            const std::uint32_t wanted = static_cast<std::uint32_t>(std::min<std::uint64_t>({
-                bytes - total, size_ - position_, protocol::MaxFileChunkBytes}));
-            std::vector<std::uint8_t> chunk;
-            if (!manager_->requestChunk(id_, index_, position_, wanted, chunk)) {
-                if (read) {
-                    *read = total;
+            // A small shell Read should not imply a disk open and a network round trip.
+            if (cursor_ == chunk_.size()) {
+                const auto wanted = static_cast<std::uint32_t>(
+                    std::min<std::uint64_t>(size_ - position_, protocol::MaxFileChunkBytes));
+                if (!manager->requestChunk(id_, index_, position_, wanted, chunk_) || chunk_.size() != wanted) {
+                    if (read) {
+                        *read = total;
+                    }
+                    clearChunk();
+                    return STG_E_READFAULT;
                 }
-                return total == 0 ? STG_E_READFAULT : S_OK;
+                cursor_ = 0;
             }
-            if (chunk.empty() || chunk.size() > wanted) {
-                if (read) {
-                    *read = total;
-                }
-                return STG_E_READFAULT;
-            }
-            std::memcpy(destination + total, chunk.data(), chunk.size());
-            total += static_cast<ULONG>(chunk.size());
-            position_ += chunk.size();
-            if (chunk.size() < wanted) {
-                break;
-            }
+            const auto count = std::min<ULONG>(bytes - total, static_cast<ULONG>(chunk_.size() - cursor_));
+            std::memcpy(destination + total, chunk_.data() + cursor_, count);
+            cursor_ += count;
+            total += count;
+            position_ += count;
+        }
+        if (position_ == size_) {
+            clearChunk();
         }
         if (read) {
             *read = total;
         }
-        return S_OK;
+        return total == bytes ? S_OK : S_FALSE;
     }
 
     HRESULT STDMETHODCALLTYPE Write(const void*, ULONG, ULONG*) override {
@@ -271,7 +285,10 @@ public:
         if (next < 0 || static_cast<std::uint64_t>(next) > size_) {
             return STG_E_INVALIDFUNCTION;
         }
-        position_ = static_cast<std::uint64_t>(next);
+        if (static_cast<std::uint64_t>(next) != position_) {
+            clearChunk();
+            position_ = static_cast<std::uint64_t>(next);
+        }
         if (position) {
             position->QuadPart = position_;
         }
@@ -322,8 +339,15 @@ public:
     }
 
 private:
+    void clearChunk() {
+        std::vector<std::uint8_t>().swap(chunk_);
+        cursor_ = 0;
+    }
+
     std::atomic<ULONG> references_{1};
-    std::shared_ptr<FileTransfer> manager_;
+    std::weak_ptr<FileTransfer> manager_;
+    std::vector<std::uint8_t> chunk_;
+    std::size_t cursor_ = 0;
     std::uint64_t id_;
     std::uint32_t index_;
     std::uint64_t size_;
@@ -471,7 +495,7 @@ public:
 
 private:
     std::atomic<ULONG> references_{1};
-    std::shared_ptr<FileTransfer> manager_;
+    std::weak_ptr<FileTransfer> manager_;
     std::uint64_t id_;
     std::vector<FileTransfer::Entry> entries_;
     CLIPFORMAT descriptorFormat_ = 0;
@@ -506,14 +530,66 @@ void FileTransfer::share(std::vector<std::wstring> paths) {
     status(L"Preparando archivos");
 }
 
+void FileTransfer::discardLocal() {
+    std::shared_ptr<Offer> old;
+    {
+        std::scoped_lock lock(pendingMutex_, offerMutex_);
+        ++generation_;
+        pending_ = {};
+        old = std::move(offer_);
+    }
+    if (old) {
+        dropRequests(old->id);
+        network_->sendFileCancel(old->id);
+    }
+}
+
+void FileTransfer::dropRequests(std::uint64_t id) {
+    {
+        std::lock_guard lock(requestMutex_);
+        requests_.erase(std::remove_if(requests_.begin(), requests_.end(),
+            [id](const Request& request) { return request.id == id; }), requests_.end());
+        closeSource_ = true;
+    }
+    requestCondition_.notify_one();
+}
+
+bool FileTransfer::available(std::uint64_t id) const {
+    return id != 0 && !stopping_ && remoteId_ == id && network_->connected();
+}
+
+bool FileTransfer::invalidateRemote(std::uint64_t id) {
+    {
+        std::lock_guard lock(responseMutex_);
+        if (id == 0 || remoteId_ != id) {
+            return false;
+        }
+        remoteId_ = 0;
+        expectedId_ = 0;
+        responseFailed_ = true;
+        responseReady_ = false;
+        std::vector<std::uint8_t>().swap(response_);
+    }
+    responseCondition_.notify_all();
+    return true;
+}
+
+void FileTransfer::discardRemote(std::uint64_t id) {
+    if (invalidateRemote(id)) {
+        network_->sendFileCancel(id);
+    }
+}
+
 void FileTransfer::stop() {
     if (stopping_.exchange(true)) {
         return;
     }
-    ++generation_;
+    {
+        std::lock_guard lock(pendingMutex_);
+        ++generation_;
+        pending_ = {};
+    }
     pendingCondition_.notify_one();
-    requestCondition_.notify_one();
-    responseCondition_.notify_all();
     {
         std::lock_guard lock(offerMutex_);
         offer_.reset();
@@ -522,6 +598,7 @@ void FileTransfer::stop() {
         std::lock_guard lock(requestMutex_);
         requests_.clear();
     }
+    requestCondition_.notify_one();
     {
         std::lock_guard lock(responseMutex_);
         responseFailed_ = true;
@@ -552,13 +629,30 @@ void FileTransfer::runOffers() {
 }
 
 void FileTransfer::runRequests() {
+    std::ifstream input;
+    std::uint64_t openId = 0, nextOffset = 0;
+    std::uint32_t openIndex = 0;
     while (!stopping_) {
         Request request;
         {
             std::unique_lock lock(requestMutex_);
-            requestCondition_.wait(lock, [&] { return stopping_ || !requests_.empty(); });
+            auto ready = [&] { return stopping_ || closeSource_ || !requests_.empty(); };
+            if (input.is_open()) {
+                // A cancelled paste may simply stop reading without notifying OLE.
+                if (!requestCondition_.wait_for(lock, std::chrono::milliseconds(500), ready)) {
+                    closeSource_ = true;
+                }
+            } else {
+                requestCondition_.wait(lock, ready);
+            }
             if (stopping_) {
                 return;
+            }
+            if (closeSource_) {
+                closeSource_ = false;
+                lock.unlock();
+                input = std::ifstream{};
+                continue;
             }
             request = requests_.front();
             requests_.pop_front();
@@ -574,15 +668,27 @@ void FileTransfer::runRequests() {
         const std::size_t wanted = static_cast<std::size_t>(std::min<std::uint64_t>({
             request.length, protocol::MaxFileChunkBytes, entry.size - request.offset}));
         try {
-            std::ifstream input(entry.source, std::ios::binary);
-            input.seekg(static_cast<std::streamoff>(request.offset));
+            if (!input.is_open() || openId != request.id || openIndex != request.index) {
+                input = std::ifstream(entry.source, std::ios::binary);
+                openId = request.id;
+                openIndex = request.index;
+                nextOffset = 0;
+            }
+            if (nextOffset != request.offset) {
+                input.seekg(static_cast<std::streamoff>(request.offset));
+            }
             std::vector<std::uint8_t> bytes(wanted);
             input.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(wanted));
-            const std::streamsize count = input.gcount();
-            if (!input && count == 0) {
+            if (input.gcount() != static_cast<std::streamsize>(wanted)) {
                 throw std::runtime_error("No se pudo leer el archivo");
             }
-            bytes.resize(static_cast<std::size_t>(count));
+            nextOffset = request.offset + wanted;
+            if (nextOffset == entry.size) {
+                input = std::ifstream{};
+            }
+            if (stopping_ || currentOffer() != offer) {
+                continue;
+            }
             protocol::Writer header;
             header.u64(request.id);
             header.u32(request.index);
@@ -591,6 +697,7 @@ void FileTransfer::runRequests() {
             packet.insert(packet.end(), bytes.begin(), bytes.end());
             network_->sendFileData(packet);
         } catch (const std::exception& exception) {
+            input = std::ifstream{};
             log(L"No se pudo leer el archivo: " + wide(exception.what()));
             network_->sendFileCancel(request.id);
         }
@@ -627,15 +734,19 @@ bool FileTransfer::sendOffer(const Pending& pending) {
         std::uint64_t previous = 0;
         {
             std::lock_guard lock(offerMutex_);
+            if (cancelled(pending.generation)) {
+                return false;
+            }
             if (offer_) {
                 previous = offer_->id;
             }
             offer_ = offer;
+            network_->sendFileManifest(manifest.data());
         }
         if (previous != 0) {
+            dropRequests(previous);
             network_->sendFileCancel(previous);
         }
-        network_->sendFileManifest(manifest.data());
         status(L"Archivos listos para pegar en la otra PC", 100);
         return true;
     } catch (const std::exception& exception) {
@@ -653,7 +764,10 @@ bool FileTransfer::collect(const std::vector<std::wstring>& paths, std::uint64_t
             return false;
         }
         const std::filesystem::path source(value);
-        if (!collectEntry(source, uniqueName(source, used), entries, total)) {
+        if (!collectEntry(source, uniqueName(source, used), generation, entries, total)) {
+            if (cancelled(generation)) {
+                return false;
+            }
             throw std::runtime_error("Revisa rutas, permisos y enlaces");
         }
     }
@@ -661,7 +775,10 @@ bool FileTransfer::collect(const std::vector<std::wstring>& paths, std::uint64_t
 }
 
 bool FileTransfer::collectEntry(const std::filesystem::path& source, const std::wstring& relative,
-                                std::vector<Entry>& entries, std::uint64_t& total) {
+                                std::uint64_t generation, std::vector<Entry>& entries, std::uint64_t& total) {
+    if (cancelled(generation) || entries.size() >= 100000) {
+        return false;
+    }
     std::error_code error;
     const auto status = std::filesystem::symlink_status(source, error);
     if (error || std::filesystem::is_symlink(status)) {
@@ -679,7 +796,8 @@ bool FileTransfer::collectEntry(const std::filesystem::path& source, const std::
             return false;
         }
         for (; iterator != end; iterator.increment(error)) {
-            if (error || !collectEntry(iterator->path(), relative + L"\\" + iterator->path().filename().wstring(), entries, total)) {
+            if (error || !collectEntry(iterator->path(), relative + L"\\" + iterator->path().filename().wstring(),
+                                       generation, entries, total)) {
                 return false;
             }
         }
@@ -699,6 +817,12 @@ bool FileTransfer::collectEntry(const std::filesystem::path& source, const std::
 
 void FileTransfer::handle(const NetworkEvent& event) {
     switch (event.kind) {
+    case NetworkEventKind::Status:
+        if (!event.connected) {
+            discardLocal();
+            invalidateRemote(remoteId_.load());
+        }
+        break;
     case NetworkEventKind::FileManifest:
         receiveManifest(event.bytes);
         break;
@@ -723,15 +847,13 @@ void FileTransfer::handle(const NetworkEvent& event) {
 }
 
 void FileTransfer::receiveManifest(const std::vector<std::uint8_t>& bytes) {
-    protocol::Frame frame;
-    frame.payload = bytes;
-    protocol::Reader reader(frame.payload);
+    protocol::Reader reader(bytes);
     std::uint64_t id = 0;
     std::uint32_t count = 0;
     std::uint64_t total = 0;
     std::vector<Entry> entries;
     std::set<std::wstring> unique;
-    if (!reader.u64(id) || !reader.u32(count) || count == 0 || count > 100000) {
+    if (!reader.u64(id) || !id || !reader.u32(count) || count == 0 || count > 100000) {
         return;
     }
     for (std::uint32_t index = 0; index < count; ++index) {
@@ -755,28 +877,23 @@ void FileTransfer::receiveManifest(const std::vector<std::uint8_t>& bytes) {
     if (!reader.done()) {
         return;
     }
-    const std::uint64_t previous = remoteId_.exchange(id);
-    if (previous != 0 && previous != id) {
-        network_->sendFileCancel(previous);
+    if (remoteId_ == id || stopping_) {
+        return;
     }
-    {
-        std::lock_guard lock(responseMutex_);
-        canceledOffers_.erase(id);
-        responseFailed_ = false;
-    }
+    discardRemote(remoteId_.load());
+    remoteId_ = id;
     FileEvent event;
     event.kind = FileEventKind::Files;
     event.text = L"Listo para pegar";
     event.progress = 100;
-    event.object = createDataObject(id, entries);
+    event.id = id;
+    event.object = createDataObject(id, std::move(entries));
     emit(std::move(event));
     status(L"Listo para pegar", 100);
 }
 
 void FileTransfer::receiveData(const std::vector<std::uint8_t>& bytes) {
-    protocol::Frame frame;
-    frame.payload = bytes;
-    protocol::Reader reader(frame.payload);
+    protocol::Reader reader(bytes);
     std::uint64_t id = 0;
     std::uint64_t offset = 0;
     std::uint32_t index = 0;
@@ -787,7 +904,7 @@ void FileTransfer::receiveData(const std::vector<std::uint8_t>& bytes) {
     }
     {
         std::lock_guard lock(responseMutex_);
-        if (id == expectedId_ && index == expectedIndex_ && offset == expectedOffset_ && !responseReady_) {
+        if (id && id == expectedId_ && index == expectedIndex_ && offset == expectedOffset_ && !responseReady_) {
             response_.assign(data, data + size);
             responseReady_ = true;
         }
@@ -796,9 +913,7 @@ void FileTransfer::receiveData(const std::vector<std::uint8_t>& bytes) {
 }
 
 void FileTransfer::receiveRequest(const std::vector<std::uint8_t>& bytes) {
-    protocol::Frame frame;
-    frame.payload = bytes;
-    protocol::Reader reader(frame.payload);
+    protocol::Reader reader(bytes);
     Request request;
     if (!reader.u64(request.id) || !reader.u32(request.index) || !reader.u64(request.offset) ||
         !reader.u32(request.length) || !reader.done() || request.length == 0 ||
@@ -816,22 +931,24 @@ void FileTransfer::receiveRequest(const std::vector<std::uint8_t>& bytes) {
 }
 
 void FileTransfer::cancel(std::uint64_t id) {
+    bool local = false;
     {
         std::lock_guard lock(offerMutex_);
         if (offer_ && offer_->id == id) {
             offer_.reset();
+            local = true;
         }
     }
-    {
-        std::lock_guard lock(responseMutex_);
-        canceledOffers_.insert(id);
-        if (remoteId_ == id) {
-            remoteId_ = 0;
-        }
-        responseFailed_ = true;
+    if (local) {
+        dropRequests(id);
+        status(L"Sin transferencia activa");
     }
-    responseCondition_.notify_all();
-    status(L"Transferencia cancelada");
+    if (invalidateRemote(id)) {
+        FileEvent event;
+        event.kind = FileEventKind::Expired;
+        event.id = id;
+        emit(std::move(event));
+    }
 }
 
 std::shared_ptr<FileTransfer::Offer> FileTransfer::currentOffer() {
@@ -839,8 +956,8 @@ std::shared_ptr<FileTransfer::Offer> FileTransfer::currentOffer() {
     return offer_;
 }
 
-std::shared_ptr<IDataObject> FileTransfer::createDataObject(std::uint64_t id, const std::vector<Entry>& entries) {
-    return std::shared_ptr<IDataObject>(new VirtualDataObject(shared_from_this(), id, entries), [](IDataObject* object) {
+std::shared_ptr<IDataObject> FileTransfer::createDataObject(std::uint64_t id, std::vector<Entry> entries) {
+    return std::shared_ptr<IDataObject>(new VirtualDataObject(shared_from_this(), id, std::move(entries)), [](IDataObject* object) {
         object->Release();
     });
 }
@@ -852,7 +969,7 @@ bool FileTransfer::requestChunk(std::uint64_t id, std::uint32_t index, std::uint
     }
     std::unique_lock chunkLock(chunkMutex_);
     std::unique_lock responseLock(responseMutex_);
-    if (canceledOffers_.count(id) != 0 || remoteId_ != id || !network_->connected()) {
+    if (!available(id)) {
         return false;
     }
     expectedId_ = id;
@@ -863,7 +980,7 @@ bool FileTransfer::requestChunk(std::uint64_t id, std::uint32_t index, std::uint
     responseFailed_ = false;
     network_->sendFileRequest(id, index, offset, length);
     const bool completed = responseCondition_.wait_for(responseLock, std::chrono::seconds(20), [&] {
-        return responseReady_ || responseFailed_ || stopping_ || canceledOffers_.count(id) != 0;
+        return responseReady_ || responseFailed_ || stopping_ || remoteId_ != id;
     });
     if (completed && responseReady_ && !responseFailed_ && response_.size() <= length) {
         data = std::move(response_);

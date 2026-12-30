@@ -1,14 +1,17 @@
 #include "Clipboard.h"
+#include "FileTransfer.h"
 
+#include <algorithm>
 #include <cstring>
+#include <cwchar>
 
 #include <shellapi.h>
 #include <shlobj.h>
 
 namespace lazo {
 
-Clipboard::Clipboard(Network& network, bool captureLocal, FilesHandler filesHandler, LogHandler logHandler)
-    : network_(network), captureLocal_(captureLocal), filesHandler_(std::move(filesHandler)), logHandler_(std::move(logHandler)) {}
+Clipboard::Clipboard(Network& network, FileTransfer& files, bool captureLocal, LogHandler logHandler)
+    : network_(network), files_(files), captureLocal_(captureLocal), logHandler_(std::move(logHandler)) {}
 
 Clipboard::~Clipboard() {
     detach();
@@ -20,6 +23,7 @@ void Clipboard::attach(HWND window) {
 }
 
 void Clipboard::detach() {
+    cancelRetry();
     clearObject();
     if (window_) {
         RemoveClipboardFormatListener(window_);
@@ -28,84 +32,144 @@ void Clipboard::detach() {
 }
 
 void Clipboard::localChange() {
-    if (!captureLocal_) {
-        return;
-    }
     const DWORD sequence = GetClipboardSequenceNumber();
-    if (sequence == ignoredSequence_ || !network_.connected()) {
+    if (sequence == ignoredSequence_ || !network_.connected() || (attempts_ && sequence == retrySequence_)) {
         return;
     }
-    if (IsClipboardFormatAvailable(CF_HDROP)) {
+    // Rendering an OLE format can bump the sequence while our virtual files
+    // are still current. Don't re-offer them or cancel their active stream.
+    if (appliedObject_) {
+        const HRESULT current = OleIsCurrentClipboard(appliedObject_.get());
+        if (current != S_FALSE) {
+            return;
+        }
+        clearObject();
+    }
+    cancelRetry();
+    if (captureLocal_ && GetClipboardOwner() != window_) {
+        processChange();
+    }
+}
+
+void Clipboard::processChange() {
+    const bool files = !pendingText_ && IsClipboardFormatAvailable(CF_HDROP);
+    if (!pendingText_ && !files && !IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+        files_.discardLocal();
+        lastTextHash_.reset();
+        ignoredSequence_ = GetClipboardSequenceNumber();
+        cancelRetry();
+        return;
+    }
+    // Let the window continue processing messages while the clipboard is busy.
+    if (!OpenClipboard(window_)) {
+        retrySequence_ = GetClipboardSequenceNumber();
+        if (++attempts_ < 10 && SetTimer(window_, RetryTimer, 20, nullptr)) {
+            return;
+        }
+        cancelRetry();
+        logHandler_(L"Portapapeles ocupado. Vuelve a copiar");
+        return;
+    }
+    attempts_ = 0;
+    if (pendingText_) {
+        applyText(*pendingText_);
+        pendingText_.reset();
+        ignoredSequence_ = GetClipboardSequenceNumber();
+        CloseClipboard();
+        return;
+    }
+    if (files) {
         auto paths = readFiles();
+        ignoredSequence_ = GetClipboardSequenceNumber();
+        CloseClipboard();
+        lastTextHash_.reset();
         if (!paths.empty()) {
-            lastText_.clear();
-            filesHandler_(std::move(paths));
+            files_.share(std::move(paths));
+        } else {
+            files_.discardLocal();
         }
         return;
     }
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+    const auto text = readText();
+    ignoredSequence_ = GetClipboardSequenceNumber();
+    CloseClipboard();
+    files_.discardLocal();
+    if (!text) {
+        lastTextHash_.reset();
+        logHandler_(L"No se pudo leer el texto o supera el límite de 2 MB");
         return;
     }
-    std::wstring text = readText();
-    if (text.size() * sizeof(wchar_t) > protocol::MaxClipboardBytes) {
-        logHandler_(L"El texto supera el límite de 2 MB");
-        return;
-    }
-    if (text != lastText_) {
-        lastText_ = text;
-        network_.sendClipboard(text);
+    const auto hash = std::hash<std::wstring>{}(*text);
+    if (hash != lastTextHash_) {
+        lastTextHash_ = hash;
+        network_.sendClipboard(*text);
     }
 }
 
 void Clipboard::remoteText(const std::vector<std::uint8_t>& bytes) {
-    const std::wstring text = bytes.empty() ? std::wstring{} : std::wstring(
+    cancelRetry();
+    std::wstring text = bytes.empty() ? std::wstring{} : std::wstring(
         reinterpret_cast<const wchar_t*>(bytes.data()), bytes.size() / sizeof(wchar_t));
-    if (text == lastText_) {
+    if (std::hash<std::wstring>{}(text) == lastTextHash_ && ignoredSequence_ == GetClipboardSequenceNumber()) {
         return;
     }
-    applyText(text);
+    files_.discardLocal();
+    clearObject();
+    pendingText_ = std::move(text);
+    processChange();
 }
 
-void Clipboard::remoteFiles(std::shared_ptr<IDataObject> object) {
-    if (object) {
-        applyFiles(std::move(object));
+void Clipboard::expire(std::uint64_t id) {
+    if (id && id == appliedId_) {
+        clearObject();
     }
 }
 
-bool Clipboard::open() const {
-    for (int attempt = 0; attempt != 10; ++attempt) {
-        if (OpenClipboard(window_)) {
-            return true;
-        }
-        Sleep(20);
-    }
-    return false;
+void Clipboard::disconnected() {
+    cancelRetry();
+    clearObject();
+    lastTextHash_.reset();
 }
 
-std::wstring Clipboard::readText() {
-    std::wstring result;
-    if (!open()) {
-        logHandler_(L"Portapapeles ocupado. Vuelve a copiar");
-        return result;
+void Clipboard::retry() {
+    if (!attempts_) {
+        return;
     }
+    if (!network_.connected() || GetClipboardSequenceNumber() != retrySequence_) {
+        cancelRetry();
+        return;
+    }
+    KillTimer(window_, RetryTimer);
+    processChange();
+}
+
+void Clipboard::cancelRetry() {
+    if (attempts_) {
+        KillTimer(window_, RetryTimer);
+        attempts_ = 0;
+    }
+    pendingText_.reset();
+}
+
+std::optional<std::wstring> Clipboard::readText() {
+    std::optional<std::wstring> result;
     HANDLE handle = GetClipboardData(CF_UNICODETEXT);
     if (handle) {
+        const auto limit = std::min<std::size_t>(GlobalSize(handle) / sizeof(wchar_t),
+                                                protocol::MaxClipboardBytes / sizeof(wchar_t) + 1);
         const auto* text = static_cast<const wchar_t*>(GlobalLock(handle));
         if (text) {
-            result = text;
+            if (const wchar_t* end = std::wmemchr(text, L'\0', limit)) {
+                result.emplace(text, end);
+            }
             GlobalUnlock(handle);
         }
     }
-    CloseClipboard();
     return result;
 }
 
 std::vector<std::wstring> Clipboard::readFiles() {
     std::vector<std::wstring> paths;
-    if (!open()) {
-        logHandler_(L"Portapapeles ocupado. Vuelve a copiar");
-        return paths;
-    }
     HANDLE handle = GetClipboardData(CF_HDROP);
     if (handle) {
         const auto* drop = static_cast<DROPFILES*>(GlobalLock(handle));
@@ -121,16 +185,10 @@ std::vector<std::wstring> Clipboard::readFiles() {
         }
         GlobalUnlock(handle);
     }
-    CloseClipboard();
     return paths;
 }
 
 void Clipboard::applyText(const std::wstring& text) {
-    clearObject();
-    if (!open()) {
-        logHandler_(L"Windows rechazó el texto del portapapeles");
-        return;
-    }
     EmptyClipboard();
     const std::size_t size = (text.size() + 1) * sizeof(wchar_t);
     HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, size);
@@ -141,37 +199,47 @@ void Clipboard::applyText(const std::wstring& text) {
             GlobalUnlock(memory);
             if (SetClipboardData(CF_UNICODETEXT, memory)) {
                 memory = nullptr;
-                lastText_ = text;
+                lastTextHash_ = std::hash<std::wstring>{}(text);
             }
         }
     }
     if (memory) {
         GlobalFree(memory);
     }
-    CloseClipboard();
-    ignoredSequence_ = GetClipboardSequenceNumber();
 }
 
-void Clipboard::applyFiles(std::shared_ptr<IDataObject> object) {
+bool Clipboard::remoteFiles(std::uint64_t id, std::shared_ptr<IDataObject> object) {
+    if (!object || !files_.available(id)) {
+        return false;
+    }
+    cancelRetry();
+    files_.discardLocal();
     clearObject();
     const HRESULT result = OleSetClipboard(object.get());
     if (FAILED(result)) {
+        files_.discardRemote(id);
         logHandler_(L"Windows rechazó los archivos del portapapeles");
-        return;
+        return false;
     }
+    appliedId_ = id;
     appliedObject_ = std::move(object);
-    lastText_.clear();
+    lastTextHash_.reset();
     ignoredSequence_ = GetClipboardSequenceNumber();
+    return true;
 }
 
 void Clipboard::clearObject() {
     if (!appliedObject_) {
         return;
     }
-    if (OleIsCurrentClipboard(appliedObject_.get()) == S_OK) {
+    auto object = std::move(appliedObject_);
+    const auto id = appliedId_;
+    appliedId_ = 0;
+    if (OleIsCurrentClipboard(object.get()) == S_OK) {
         OleSetClipboard(nullptr);
+        ignoredSequence_ = GetClipboardSequenceNumber();
     }
-    appliedObject_.reset();
+    files_.discardRemote(id);
 }
 
 }

@@ -5,8 +5,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <map>
 #include <set>
+#include <thread>
 
 #include <windows.h>
 
@@ -19,10 +21,9 @@ public:
     Input(Network& network, StateHandler stateHandler);
     ~Input();
 
-    bool start(HWND window, bool secondaryRight, std::wstring& error);
+    bool start(bool secondaryRight, std::wstring& error);
     void stop();
-    void rawInput(HRAWINPUT input);
-    void returnToLocal();
+    void requestReturn();
     bool remoteActive() const;
 
     static bool injectMouseMove(const protocol::Screen& screen, std::int32_t x, std::int32_t y);
@@ -31,6 +32,11 @@ public:
     static bool injectKey(std::uint32_t key, bool down, bool extended);
 
 private:
+    void captureLoop(std::promise<std::wstring> ready);
+    bool install(HWND window, std::wstring& error);
+    void uninstall();
+    void rawInput(HRAWINPUT input);
+    void returnToLocal();
     static LRESULT CALLBACK mouseProcedure(int code, WPARAM wParam, LPARAM lParam);
     static LRESULT CALLBACK keyboardProcedure(int code, WPARAM wParam, LPARAM lParam);
     LRESULT mouseMessage(WPARAM message, const MSLLHOOKSTRUCT& data);
@@ -39,13 +45,14 @@ private:
     void releasePressedInputs();
     bool hotkeyPressed(std::uint32_t key, bool down) const;
 
-    static Input* instance_;
+    static thread_local Input* instance_;
 
     Network& network_;
     StateHandler stateHandler_;
+    std::thread thread_;
+    DWORD threadId_ = 0;
     HHOOK mouseHook_ = nullptr;
     HHOOK keyboardHook_ = nullptr;
-    HWND rawWindow_ = nullptr;
     bool secondaryRight_ = true;
     std::atomic<bool> remote_{false};
     bool cursorHidden_ = false;

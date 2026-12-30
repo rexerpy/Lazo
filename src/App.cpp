@@ -3,8 +3,11 @@
 #include "resource.h"
 
 #include <algorithm>
+#include <chrono>
 #include <commctrl.h>
 #include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <shellapi.h>
 #include <strsafe.h>
 
@@ -14,6 +17,7 @@ namespace {
 constexpr UINT NetworkMessage = WM_APP + 1;
 constexpr UINT FileMessage = WM_APP + 2;
 constexpr UINT TrayMessage = WM_APP + 3;
+constexpr UINT InputStateMessage = WM_APP + 4;
 constexpr UINT ReturnHotkey = 1;
 constexpr COLORREF Background = RGB(244, 248, 250);
 constexpr COLORREF Navy = RGB(21, 38, 61);
@@ -85,7 +89,7 @@ int App::run(int showCommand) {
     const int height = rectangle.bottom - rectangle.top;
     const int x = std::max(0, (GetSystemMetrics(SM_CXSCREEN) - width) / 2);
     const int y = std::max(0, (GetSystemMetrics(SM_CYSCREEN) - height) / 2);
-    CreateWindowExW(0, className, L"Lazo 0.7.0", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+    CreateWindowExW(0, className, L"Lazo 0.7.5", WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
                     x, y, width, height, nullptr, nullptr, instance_, this);
     if (!window_) {
         return 1;
@@ -155,6 +159,12 @@ LRESULT App::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
                     saveConfig(config_);
                 }
                 return 0;
+            case IDC_IPV6:
+                if (!running_ && config_.primary) {
+                    config_.listenIPv6 = SendMessageW(ipv6Check_, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    saveConfig(config_);
+                }
+                return 0;
             case IDC_START:
                 if (running_) {
                     stopSession();
@@ -213,6 +223,11 @@ LRESULT App::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         }
         return reinterpret_cast<LRESULT>(GetStockObject(NULL_BRUSH));
     }
+    case WM_CTLCOLORBTN:
+        if (reinterpret_cast<HWND>(lParam) == ipv6Check_) {
+            return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
+        }
+        break;
     case WM_CTLCOLOREDIT:
         SetTextColor(reinterpret_cast<HDC>(wParam), Text);
         SetBkColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
@@ -221,33 +236,55 @@ LRESULT App::handleMessage(UINT message, WPARAM wParam, LPARAM lParam) {
         SetTextColor(reinterpret_cast<HDC>(wParam), Muted);
         SetBkColor(reinterpret_cast<HDC>(wParam), RGB(255, 255, 255));
         return reinterpret_cast<LRESULT>(GetStockObject(WHITE_BRUSH));
-    case WM_INPUT:
-        if (input_) {
-            input_->rawInput(reinterpret_cast<HRAWINPUT>(lParam));
+    case InputStateMessage:
+        if (input_ && connected_ && input_->remoteActive() == (wParam != 0)) {
+            setRemoteState(wParam != 0);
         }
-        break;
+        return 0;
     case WM_CLIPBOARDUPDATE:
         if (clipboard_) {
             clipboard_->localChange();
         }
         return 0;
+    case WM_TIMER:
+        if (wParam == Clipboard::RetryTimer && clipboard_) {
+            clipboard_->retry();
+            return 0;
+        }
+        break;
     case WM_HOTKEY:
         if (wParam == ReturnHotkey) {
             if (config_.primary && input_) {
-                input_->returnToLocal();
+                input_->requestReturn();
             } else if (network_) {
                 network_->sendReturnControl();
             }
         }
         return 0;
     case NetworkMessage: {
-        std::unique_ptr<NetworkEvent> event(reinterpret_cast<NetworkEvent*>(lParam));
-        handleNetwork(*event);
+        WindowEvent event;
+        {
+            std::lock_guard lock(networkEventsMutex_);
+            if (networkEvents_.empty()) {
+                return 0;
+            }
+            event = std::move(networkEvents_.front());
+            networkEvents_.pop_front();
+        }
+        handleNetwork(event);
         return 0;
     }
     case FileMessage: {
-        std::unique_ptr<FileEvent> event(reinterpret_cast<FileEvent*>(lParam));
-        handleFile(*event);
+        FileEvent event;
+        {
+            std::lock_guard lock(networkEventsMutex_);
+            if (fileEvents_.empty()) {
+                return 0;
+            }
+            event = std::move(fileEvents_.front());
+            fileEvents_.pop_front();
+        }
+        handleFile(event);
         return 0;
     }
     case TrayMessage:
@@ -304,7 +341,9 @@ void App::createControls() {
     secondaryButton_ = makeControl(window_, 0, L"BUTTON", L"Secundaria", BS_OWNERDRAW | WS_TABSTOP,
                                    px(290), px(172), px(230), px(40), IDC_SECONDARY);
     locationLabel_ = makeControl(window_, 0, L"STATIC", L"Ubicación de la PC secundaria", SS_LEFT,
-                                 px(40), px(226), px(330), px(22));
+                                 px(40), px(226), px(215), px(22));
+    ipv6Check_ = makeControl(window_, 0, L"BUTTON", L"IPv6 local", BS_AUTOCHECKBOX | WS_TABSTOP,
+                             px(266), px(223), px(100), px(22), IDC_IPV6);
     makeControl(window_, 0, L"STATIC", L"Puerto", SS_LEFT, px(400), px(226), px(120), px(22));
     leftButton_ = makeControl(window_, 0, L"BUTTON", L"Izquierda", BS_OWNERDRAW | WS_TABSTOP,
                               px(40), px(253), px(155), px(38), IDC_LEFT);
@@ -328,7 +367,7 @@ void App::createControls() {
     controlLabel_ = makeControl(window_, 0, L"STATIC", L"Control local", SS_RIGHT,
                                 px(360), px(520), px(160), px(24), IDC_CONTROL_STATE);
     latencyLabel_ = makeControl(window_, 0, L"STATIC", latencyText_.c_str(), SS_LEFT | SS_CENTERIMAGE,
-                                px(40), px(549), px(200), px(26), IDC_LATENCY);
+                                px(40), px(549), px(480), px(26), IDC_LATENCY);
     logList_ = makeControl(window_, WS_EX_CLIENTEDGE, L"LISTBOX", nullptr, WS_VSCROLL | LBS_NOINTEGRALHEIGHT | LBS_NOTIFY,
                            px(40), px(585), px(480), px(50), IDC_LOG);
     makeControl(window_, 0, L"STATIC", L"Ctrl + Alt + Esc para volver   ·   Al cerrar, Lazo sigue en la bandeja", SS_CENTER,
@@ -352,6 +391,9 @@ void App::updateControls() {
     ShowWindow(leftButton_, config_.primary ? SW_SHOW : SW_HIDE);
     ShowWindow(rightButton_, config_.primary ? SW_SHOW : SW_HIDE);
     ShowWindow(addressEdit_, config_.primary ? SW_HIDE : SW_SHOW);
+    ShowWindow(ipv6Check_, config_.primary ? SW_SHOW : SW_HIDE);
+    SendMessageW(ipv6Check_, BM_SETCHECK, config_.listenIPv6 ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(ipv6Check_, !running_);
     SetWindowTextW(locationLabel_, config_.primary ? L"Ubicación de la PC secundaria" : L"IP de la PC principal");
     EnableWindow(primaryButton_, !running_);
     EnableWindow(secondaryButton_, !running_);
@@ -412,20 +454,28 @@ void App::startSession() {
     connected_ = false;
     inputErrorLogged_ = false;
 
-    network_ = std::make_shared<Network>(config_.primary, config_.address, config_.port,
-                                         [this](NetworkEvent event) { onNetwork(std::move(event)); });
+    network_ = std::make_shared<Network>(config_.primary, config_.primary ? L"" : config_.address, config_.port,
+                                         [this](NetworkEvent event) { onNetwork(std::move(event)); }, config_.listenIPv6);
     files_ = std::make_shared<FileTransfer>(network_, [this](FileEvent event) { onFile(std::move(event)); });
-    clipboard_ = std::make_unique<Clipboard>(*network_, config_.shareClipboard, [this](std::vector<std::wstring> paths) {
-        if (files_) {
-            files_->share(std::move(paths));
-        }
-    }, [this](const std::wstring& text) { appendLog(text); });
+    clipboard_ = std::make_unique<Clipboard>(*network_, *files_, config_.shareClipboard,
+                                             [this](const std::wstring& text) { appendLog(text); });
     clipboard_->attach(window_);
     if (config_.primary) {
-        input_ = std::make_unique<Input>(*network_, [this](bool active) { setRemoteState(active); });
+        input_ = std::make_unique<Input>(*network_, [window = window_](bool active) {
+            PostMessageW(window, InputStateMessage, active, 0);
+        });
         std::wstring error;
-        if (!input_->start(window_, config_.secondaryRight, error)) {
+        if (!input_->start(config_.secondaryRight, error)) {
             MessageBoxW(window_, error.c_str(), L"No se pudo iniciar Lazo", MB_OK | MB_ICONERROR);
+            stopSession();
+            updateControls();
+            return;
+        }
+    } else {
+        try {
+            remoteInput_ = std::make_unique<RemoteInput>();
+        } catch (const std::system_error&) {
+            MessageBoxW(window_, L"No se pudo iniciar la entrada remota", L"Lazo", MB_OK | MB_ICONERROR);
             stopSession();
             updateControls();
             return;
@@ -443,19 +493,28 @@ void App::startSession() {
 }
 
 void App::stopSession() {
-    releaseRemoteInputs();
     if (input_) {
-        input_->returnToLocal();
         input_->stop();
+    }
+    if (remoteInput_) {
+        // Stop accepting input immediately, even if OLE or a file transfer
+        // takes time to shut down. Keep the object alive until the reader exits.
+        remoteInput_->stop();
     }
     if (clipboard_) {
         clipboard_->detach();
     }
+    if (network_) {
+        network_->stop();
+    }
     if (files_) {
         files_->stop();
     }
-    if (network_) {
-        network_->stop();
+    remoteInput_.reset();
+    {
+        std::lock_guard lock(networkEventsMutex_);
+        networkEvents_.clear();
+        fileEvents_.clear();
     }
     clipboard_.reset();
     input_.reset();
@@ -465,6 +524,8 @@ void App::stopSession() {
     connected_ = false;
     remote_ = false;
     statusText_ = L"Detenido";
+    saveLatencyReport();
+    latencySamples_.clear();
     latencyText_ = L"Ping: —";
 }
 
@@ -478,6 +539,28 @@ void App::shutdown() {
 }
 
 void App::onNetwork(NetworkEvent event) {
+    if (event.kind == NetworkEventKind::Status && !event.connected && files_) {
+        files_->handle(event);
+    }
+    if (remoteInput_) {
+        switch (event.kind) {
+        case NetworkEventKind::MouseMove:
+        case NetworkEventKind::MouseButton:
+        case NetworkEventKind::MouseWheel:
+        case NetworkEventKind::Key:
+            if (!remoteInput_->enqueue(std::move(event))) {
+                network_->sendReturnControl();
+            }
+            return;
+        case NetworkEventKind::Status:
+            if (!event.connected) {
+                remoteInput_->reset();
+            }
+            break;
+        default:
+            break;
+        }
+    }
     if (event.kind == NetworkEventKind::FileManifest || event.kind == NetworkEventKind::FileData ||
         event.kind == NetworkEventKind::FileRequest || event.kind == NetworkEventKind::FileCancel) {
         if (files_) {
@@ -485,27 +568,44 @@ void App::onNetwork(NetworkEvent event) {
         }
         return;
     }
-    auto* copy = new NetworkEvent(std::move(event));
-    if (!PostMessageW(window_, NetworkMessage, 0, reinterpret_cast<LPARAM>(copy))) {
-        delete copy;
+    WindowEvent pending;
+    if (event.kind == NetworkEventKind::Latency) {
+        pending.received = std::chrono::steady_clock::now();
+        GetLocalTime(&pending.time);
+        if (remoteInput_) {
+            pending.input = remoteInput_->takeMetrics();
+        }
+    }
+    pending.event = std::move(event);
+    std::lock_guard lock(networkEventsMutex_);
+    networkEvents_.push_back(std::move(pending));
+    if (!PostMessageW(window_, NetworkMessage, 0, 0)) {
+        networkEvents_.pop_back();
     }
 }
 
 void App::onFile(FileEvent event) {
-    auto* copy = new FileEvent(std::move(event));
-    if (!PostMessageW(window_, FileMessage, 0, reinterpret_cast<LPARAM>(copy))) {
-        delete copy;
+    std::lock_guard lock(networkEventsMutex_);
+    fileEvents_.push_back(std::move(event));
+    if (!PostMessageW(window_, FileMessage, 0, 0)) {
+        fileEvents_.pop_back();
     }
 }
 
-void App::handleNetwork(const NetworkEvent& event) {
+void App::handleNetwork(const WindowEvent& pending) {
+    const auto& event = pending.event;
     switch (event.kind) {
     case NetworkEventKind::Status:
         connected_ = event.connected;
         if (!connected_) {
-            releaseRemoteInputs();
+            if (clipboard_) {
+                clipboard_->disconnected();
+            }
+            latencySamples_.clear();
+            latencyText_ = L"Ping: —";
+            remote_ = false;
             if (input_) {
-                input_->returnToLocal();
+                input_->requestReturn();
             }
         }
         updateStatus(event.text);
@@ -517,31 +617,6 @@ void App::handleNetwork(const NetworkEvent& event) {
     case NetworkEventKind::Screen:
         appendLog(L"Pantalla remota: " + std::to_wstring(event.screen.width) + L" × " + std::to_wstring(event.screen.height));
         break;
-    case NetworkEventKind::MouseMove:
-        if (!Input::injectMouseMove(event.screen, event.x, event.y) && !inputErrorLogged_) {
-            appendLog(L"Windows rechazó la entrada simulada");
-            inputErrorLogged_ = true;
-        }
-        break;
-    case NetworkEventKind::MouseButton:
-        Input::injectMouseButton(event.button, event.down);
-        if (event.down) {
-            remoteButtons_.insert(event.button);
-        } else {
-            remoteButtons_.erase(event.button);
-        }
-        break;
-    case NetworkEventKind::MouseWheel:
-        Input::injectMouseWheel(event.delta, event.extended);
-        break;
-    case NetworkEventKind::Key:
-        Input::injectKey(event.key, event.down, event.extended);
-        if (event.down) {
-            remoteKeys_[event.key] = event.extended;
-        } else {
-            remoteKeys_.erase(event.key);
-        }
-        break;
     case NetworkEventKind::Clipboard:
         if (clipboard_) {
             clipboard_->remoteText(event.bytes);
@@ -549,17 +624,86 @@ void App::handleNetwork(const NetworkEvent& event) {
         }
         break;
     case NetworkEventKind::Latency:
-        latencyText_ = L"Ping: " + std::to_wstring(event.value) + L" ms";
-        SetWindowTextW(latencyLabel_, latencyText_.c_str());
+        updateLatency(pending);
         break;
     case NetworkEventKind::ReturnControl:
         if (input_) {
-            input_->returnToLocal();
+            input_->requestReturn();
         }
         break;
     default:
         break;
     }
+}
+
+void App::updateLatency(const WindowEvent& pending) {
+    const auto& event = pending.event;
+    const auto& metrics = pending.input;
+    const auto elapsed = std::chrono::steady_clock::now() - pending.received;
+    const auto windowUs = std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count();
+    if (metrics.rejected && !inputErrorLogged_) {
+        appendLog(L"Windows rechazó la entrada simulada");
+        inputErrorLogged_ = true;
+    }
+    latencySamples_.push_back(event.latencyUs);
+    if (latencySamples_.size() > 10) {
+        latencySamples_.pop_front();
+    }
+    const auto peak = *std::max_element(latencySamples_.begin(), latencySamples_.end());
+    const bool ipv6 = config_.primary ? config_.listenIPv6 : config_.address.find(L':') != std::wstring::npos;
+    wchar_t text[128];
+    wchar_t mouse[48] = L"Mouse: TCP";
+    if (event.udpActive) {
+        swprintf_s(mouse, L"Mouse: UDP %.1f ms", event.udpRttUs / 1000.0);
+    }
+    swprintf_s(text, L"IPv%u  ·  %s  ·  TCP: %.1f ms  ·  Máx. TCP: %.1f ms",
+               ipv6 ? 6u : 4u, mouse, event.latencyUs / 1000.0, peak / 1000.0);
+    latencyText_ = text;
+    SetWindowTextW(latencyLabel_, latencyText_.c_str());
+
+    // Keep aggregate timing only. File I/O happens once the session has stopped.
+    const auto& time = pending.time;
+    char row[192];
+    sprintf_s(row, "%02u:%02u:%02u.%03u,%s,IPv%u,%llu,%llu,", time.wHour, time.wMinute,
+              time.wSecond, time.wMilliseconds, config_.primary ? "principal" : "secundaria",
+              ipv6 ? 6u : 4u, event.latencyUs, event.queueDelayUs);
+    std::string sample = row;
+    if (event.hasTcpInfo) {
+        sample += std::to_string(event.tcpRttUs) + "," + std::to_string(event.retransmittedBytes);
+    } else {
+        sample += ",";
+    }
+    sample += event.udpActive ? ",UDP," : ",TCP,";
+    sample += std::to_string(event.udpRttUs) + "," + std::to_string(event.udpPeakUs) + "," +
+              std::to_string(event.udpMissed) + ",";
+    if (!config_.primary) {
+        sample += std::to_string(metrics.mouseMaxUs) + "," + std::to_string(metrics.queueMaxUs) + "," +
+                  std::to_string(metrics.injectMaxUs) + "," + std::to_string(metrics.rejected);
+    } else {
+        sample += ",,,";
+    }
+    sample += "," + std::to_string(windowUs) + "," + std::to_string(event.clipboardReceived) +
+              "," + std::to_string(event.fileBlocks);
+    latencyReport_.push_back(std::move(sample));
+    if (latencyReport_.size() > 120) {
+        latencyReport_.pop_front();
+    }
+}
+
+void App::saveLatencyReport() {
+    if (latencyReport_.empty()) {
+        return;
+    }
+    const auto path = std::filesystem::path(configPath()).parent_path() / L"lazo_latencia.csv";
+    std::ofstream report(path);
+    report << "hora,rol,protocolo,ping_us,cola_max_us,tcp_rtt_us,bytes_retransmitidos,"
+              "mouse,udp_us,udp_max_us,udp_sin_respuesta,aplicar_mouse_max_us,"
+              "cola_entrada_max_us,sendinput_max_us,entradas_rechazadas,ventana_us,"
+              "copias_recibidas,bloques_archivo\n";
+    for (const auto& sample : latencyReport_) {
+        report << sample << '\n';
+    }
+    latencyReport_.clear();
 }
 
 void App::handleFile(const FileEvent& event) {
@@ -570,13 +714,20 @@ void App::handleFile(const FileEvent& event) {
         SendMessageW(progress_, PBM_SETPOS, event.progress, 0);
         break;
     case FileEventKind::Files:
-        if (clipboard_) {
-            clipboard_->remoteFiles(event.object);
+        if (clipboard_ && clipboard_->remoteFiles(event.id, event.object)) {
             fileText_ = L"Listo para pegar con Ctrl + V";
             SetWindowTextW(fileLabel_, fileText_.c_str());
             SendMessageW(progress_, PBM_SETPOS, 100, 0);
             appendLog(L"Archivos disponibles desde la otra PC");
         }
+        break;
+    case FileEventKind::Expired:
+        if (clipboard_) {
+            clipboard_->expire(event.id);
+        }
+        fileText_ = L"Sin transferencia activa";
+        SetWindowTextW(fileLabel_, fileText_.c_str());
+        SendMessageW(progress_, PBM_SETPOS, 0, 0);
         break;
     case FileEventKind::Log:
         appendLog(event.text);
@@ -610,19 +761,9 @@ void App::showTrayMenu() {
 void App::setRemoteState(bool active) {
     remote_ = active;
     SetWindowTextW(controlLabel_, active ? L"Control remoto" : L"Control local");
-    updateStatus(active ? L"Controlando la PC secundaria. Ctrl + Alt + Esc para volver" :
-                          L"Secundario conectado. Cruza el borde para controlarlo");
-}
-
-void App::releaseRemoteInputs() {
-    for (const auto& [key, extended] : remoteKeys_) {
-        Input::injectKey(key, false, extended);
-    }
-    for (std::uint8_t button : remoteButtons_) {
-        Input::injectMouseButton(button, false);
-    }
-    remoteKeys_.clear();
-    remoteButtons_.clear();
+    statusText_ = active ? L"Controlando la PC secundaria. Ctrl + Alt + Esc para volver" :
+                          L"Secundario conectado. Cruza el borde para controlarlo";
+    SetWindowTextW(statusLabel_, statusText_.c_str());
 }
 
 int App::px(int value) const {

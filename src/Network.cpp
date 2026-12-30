@@ -5,9 +5,82 @@
 #include <cstring>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <mstcpip.h>
+#include <iphlpapi.h>
 
 namespace lazo {
 namespace {
+
+constexpr std::uint64_t MoveIntervalUs = 5000;
+constexpr std::uint64_t FinalPositionDelayUs = 45000;
+constexpr std::uint64_t MovesPerProbe = 2;
+constexpr std::uint64_t MaxUnconfirmedMoves = 6;
+
+// Each PC must use its own interface index for a link-local IPv6 address.
+bool localLinkAddress(sockaddr_in6& result) {
+    ULONG bytes = 15 * 1024;
+    std::vector<std::uint8_t> buffer(bytes);
+    constexpr ULONG flags = GAA_FLAG_INCLUDE_GATEWAYS | GAA_FLAG_SKIP_DNS_SERVER |
+                            GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST;
+    auto* adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+    ULONG status = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, adapters, &bytes);
+    if (status == ERROR_BUFFER_OVERFLOW) {
+        buffer.resize(bytes);
+        adapters = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(buffer.data());
+        status = GetAdaptersAddresses(AF_UNSPEC, flags, nullptr, adapters, &bytes);
+    }
+    if (status != NO_ERROR) {
+        return false;
+    }
+    const IP_ADAPTER_ADDRESSES* best = nullptr;
+    for (auto* nic = adapters; nic; nic = nic->Next) {
+        if (nic->OperStatus != IfOperStatusUp || !nic->Ipv6IfIndex ||
+            (nic->IfType != IF_TYPE_ETHERNET_CSMACD && nic->IfType != IF_TYPE_IEEE80211)) {
+            continue;
+        }
+        if (best && (best->FirstGatewayAddress != nullptr) != (nic->FirstGatewayAddress != nullptr)) {
+            if (best->FirstGatewayAddress) {
+                continue;
+            }
+        } else if (best && best->Ipv6Metric <= nic->Ipv6Metric) {
+            continue;
+        }
+        for (auto* item = nic->FirstUnicastAddress; item; item = item->Next) {
+            if (item->DadState != IpDadStatePreferred || item->Address.lpSockaddr->sa_family != AF_INET6) {
+                continue;
+            }
+            const auto* address = reinterpret_cast<const sockaddr_in6*>(item->Address.lpSockaddr);
+            if (IN6_IS_ADDR_LINKLOCAL(&address->sin6_addr)) {
+                result = *address;
+                result.sin6_scope_id = nic->Ipv6IfIndex;
+                best = nic;
+                break;
+            }
+        }
+    }
+    return best != nullptr;
+}
+
+std::uint64_t nowMicros() {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// A key or button interrupts the timer immediately. Avoid changing the system timer resolution.
+void waitForWork(HANDLE signal, HANDLE timer, std::uint64_t delayUs) {
+    if (delayUs == 0) {
+        WaitForSingleObject(signal, INFINITE);
+        return;
+    }
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<LONGLONG>(delayUs * 10);
+    if (timer && SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE)) {
+        const HANDLE handles[]{signal, timer};
+        WaitForMultipleObjects(2, handles, FALSE, INFINITE);
+    } else {
+        WaitForSingleObject(signal, static_cast<DWORD>((delayUs + 999) / 1000));
+    }
+}
 
 std::wstring errorText(unsigned long error) {
     wchar_t* buffer = nullptr;
@@ -55,11 +128,14 @@ struct WinsockRuntime {
 
 }
 
-Network::Network(bool primary, std::wstring address, std::uint16_t port, EventHandler handler)
-    : primary_(primary), address_(std::move(address)), port_(port), handler_(std::move(handler)) {}
+Network::Network(bool primary, std::wstring address, std::uint16_t port, EventHandler handler, bool listenIPv6)
+    : primary_(primary), listenIPv6_(listenIPv6), address_(std::move(address)), port_(port), handler_(std::move(handler)) {}
 
 Network::~Network() {
     stop();
+    if (queueEvent_) {
+        CloseHandle(queueEvent_);
+    }
 }
 
 bool Network::start(std::wstring& error) {
@@ -70,6 +146,13 @@ bool Network::start(std::wstring& error) {
     }
     if (thread_.joinable()) {
         return true;
+    }
+    if (!queueEvent_) {
+        queueEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!queueEvent_) {
+            error = L"No se pudo iniciar la cola de envío";
+            return false;
+        }
     }
     stopping_ = false;
     try {
@@ -86,7 +169,9 @@ void Network::stop() {
     stopping_ = true;
     closeListener();
     closeConnection();
-    queueCondition_.notify_all();
+    if (queueEvent_) {
+        SetEvent(queueEvent_);
+    }
     fileSpaceCondition_.notify_all();
     if (thread_.joinable()) {
         thread_.join();
@@ -106,19 +191,18 @@ protocol::Screen Network::remoteScreen() const {
 }
 
 void Network::sendMouseMove(std::int32_t x, std::int32_t y) {
-    if (!connected_) {
+    std::lock_guard lock(queueMutex_);
+    if (!connected_ || stopping_) {
         return;
     }
-    Outgoing packet{protocol::MessageType::MouseMove, makePacket(protocol::MessageType::MouseMove, protocol::makeMouseMove(x, y))};
-    {
-        std::lock_guard lock(queueMutex_);
-        if (!connected_) {
-            return;
-        }
-        mousePacket_ = std::move(packet);
-        mouseQueued_ = true;
+    ++position_.sequence;
+    position_.x = x;
+    position_.y = y;
+    syncDueUs_ = 0;
+    if (!movePending_) {
+        movePending_ = true;
+        SetEvent(motionEvent_ ? motionEvent_ : queueEvent_);
     }
-    queueCondition_.notify_one();
 }
 
 void Network::sendMouseButton(std::uint8_t button, bool down) {
@@ -164,7 +248,7 @@ void Network::sendFileManifest(const std::vector<std::uint8_t>& manifest) {
 
 void Network::sendFileData(const std::vector<std::uint8_t>& data) {
     if (connected_ && data.size() <= protocol::MaxFileChunkBytes + 20) {
-        queueFrame(protocol::MessageType::FileData, data, true);
+        queueFrame(protocol::MessageType::FileData, data);
     }
 }
 
@@ -181,8 +265,27 @@ void Network::sendFileRequest(std::uint64_t transferId, std::uint32_t index, std
 
 void Network::sendFileCancel(std::uint64_t transferId) {
     if (connected_) {
-        queueFrame(protocol::MessageType::FileCancel, protocol::makeTimestamp(transferId));
+        const auto id = protocol::makeTimestamp(transferId);
+        discardFileFrames(id);
+        queueFrame(protocol::MessageType::FileCancel, id);
     }
+}
+
+void Network::discardFileFrames(const std::vector<std::uint8_t>& id) {
+    // The first eight payload bytes identify the offer on all three file frames.
+    const auto belongs = [&](const Outgoing& queued) {
+        return (queued.type == protocol::MessageType::FileData ||
+                queued.type == protocol::MessageType::FileRequest ||
+                queued.type == protocol::MessageType::FileManifest) &&
+               queued.bytes.size() >= protocol::HeaderSize + id.size() &&
+               std::equal(id.begin(), id.end(), queued.bytes.begin() + protocol::HeaderSize);
+    };
+    {
+        std::lock_guard lock(queueMutex_);
+        fileQueue_.erase(std::remove_if(fileQueue_.begin(), fileQueue_.end(), belongs), fileQueue_.end());
+        controlQueue_.erase(std::remove_if(controlQueue_.begin(), controlQueue_.end(), belongs), controlQueue_.end());
+    }
+    fileSpaceCondition_.notify_all();
 }
 
 void Network::run() {
@@ -209,8 +312,11 @@ void Network::run() {
 
         socket_.store(connection);
         receiveBuffer_.clear();
+        previousRetransmitted_ = 0;
+        clipboardReceived_ = fileBlocks_ = 0;
         if (!configureSocket(connection) || !handshake()) {
             closeConnection();
+            udp_.close();
             if (!stopping()) {
                 emitStatus(false, primary_ ? L"Esperando al secundario" : L"Reconectando");
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -218,8 +324,32 @@ void Network::run() {
             continue;
         }
 
+        // A large TCP write may block in Winsock even with an empty application
+        // queue. Only a primary with a negotiated UDP channel needs this worker.
+        std::thread motion;
+        if (primary_ && udp_.socket() != INVALID_SOCKET) {
+            std::lock_guard lock(queueMutex_);
+            motionEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            if (motionEvent_) {
+                try {
+                    motion = std::thread(&Network::motionLoop, this);
+                } catch (const std::system_error&) {
+                    // The regular sender can still handle both transports.
+                    CloseHandle(motionEvent_);
+                    motionEvent_ = nullptr;
+                }
+            }
+        }
         receiveLoop();
         closeConnection();
+        if (motion.joinable()) {
+            SetEvent(motionEvent_);
+            motion.join();
+            std::lock_guard lock(queueMutex_);
+            CloseHandle(motionEvent_);
+            motionEvent_ = nullptr;
+        }
+        udp_.close();
         if (!stopping()) {
             emitStatus(false, primary_ ? L"Secundario desconectado. Esperando una nueva conexión" : L"Principal desconectado. Reconectando");
             for (int index = 0; index < 20 && !stopping(); ++index) {
@@ -232,24 +362,43 @@ void Network::run() {
 }
 
 bool Network::openListener() {
-    SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in v4{};
+    v4.sin_family = AF_INET;
+    v4.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (!listenIPv6_ && !address_.empty() && InetPtonW(AF_INET, address_.c_str(), &v4.sin_addr) != 1) {
+        emitLog(L"Dirección local no válida");
+        return false;
+    }
+    v4.sin_port = htons(port_);
+    sockaddr_in6 v6{};
+    if (listenIPv6_) {
+        if (!localLinkAddress(v6)) {
+            emitStatus(false, L"No hay IPv6 local disponible. Prueba con IPv4.");
+            return false;
+        }
+        v6.sin6_port = htons(port_);
+    }
+    const sockaddr* address = listenIPv6_ ? reinterpret_cast<const sockaddr*>(&v6) : reinterpret_cast<const sockaddr*>(&v4);
+    const int length = listenIPv6_ ? sizeof(v6) : sizeof(v4);
+    SOCKET listener = ::socket(address->sa_family, SOCK_STREAM, IPPROTO_TCP);
     if (listener == INVALID_SOCKET) {
         emitLog(L"No se pudo crear el socket: " + errorText(WSAGetLastError()));
         return false;
     }
     BOOL reuse = TRUE;
     setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof(reuse));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons(port_);
-    if (bind(listener, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == SOCKET_ERROR ||
-        listen(listener, 1) == SOCKET_ERROR) {
+    if (bind(listener, address, length) == SOCKET_ERROR || listen(listener, 1) == SOCKET_ERROR) {
         emitLog(L"El puerto no está disponible: " + errorText(WSAGetLastError()));
         closesocket(listener);
         return false;
     }
     listener_.store(listener);
+    if (listenIPv6_) {
+        wchar_t text[INET6_ADDRSTRLEN]{};
+        if (InetNtopW(AF_INET6, &v6.sin6_addr, text, INET6_ADDRSTRLEN)) {
+            emitStatus(false, std::wstring(L"IPv6 para la Secundaria:\r\n") + text);
+        }
+    }
     emitLog(L"Escuchando en el puerto " + std::to_wstring(port_));
     return true;
 }
@@ -267,16 +416,22 @@ SOCKET Network::acceptClient() {
     if (selected <= 0 || stopping()) {
         return INVALID_SOCKET;
     }
-    SOCKET accepted = accept(listener, nullptr, nullptr);
+    sockaddr_storage peer{};
+    int size = sizeof(peer);
+    SOCKET accepted = accept(listener, reinterpret_cast<sockaddr*>(&peer), &size);
     if (accepted == INVALID_SOCKET) {
         closeListener();
+    } else if (listenIPv6_ && (peer.ss_family != AF_INET6 ||
+               !IN6_IS_ADDR_LINKLOCAL(&reinterpret_cast<const sockaddr_in6*>(&peer)->sin6_addr))) {
+        closesocket(accepted);
+        return INVALID_SOCKET;
     }
     return accepted;
 }
 
 SOCKET Network::connectToPrimary() {
     addrinfo hints{};
-    hints.ai_family = AF_INET;
+    hints.ai_family = address_.find(L':') == std::wstring::npos ? AF_INET : AF_INET6;
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
     addrinfo* addresses = nullptr;
@@ -288,6 +443,19 @@ SOCKET Network::connectToPrimary() {
 
     SOCKET result = INVALID_SOCKET;
     for (addrinfo* current = addresses; current && !stopping(); current = current->ai_next) {
+        if (current->ai_family == AF_INET6) {
+            auto* remote = reinterpret_cast<sockaddr_in6*>(current->ai_addr);
+            if (!IN6_IS_ADDR_LINKLOCAL(&remote->sin6_addr) && !IN6_IS_ADDR_LOOPBACK(&remote->sin6_addr)) {
+                continue;
+            }
+            if (IN6_IS_ADDR_LINKLOCAL(&remote->sin6_addr) && !remote->sin6_scope_id) {
+                sockaddr_in6 local{};
+                if (!localLinkAddress(local)) {
+                    continue;
+                }
+                remote->sin6_scope_id = local.sin6_scope_id;
+            }
+        }
         SOCKET candidate = ::socket(current->ai_family, current->ai_socktype, current->ai_protocol);
         if (candidate == INVALID_SOCKET) {
             continue;
@@ -327,7 +495,11 @@ bool Network::configureSocket(SOCKET socket) {
 }
 
 bool Network::handshake() {
-    if (!sendFrame(protocol::MessageType::Hello, protocol::makeHello(primary_, localScreen()))) {
+    localScreen_ = localScreen();
+    mouseOrder_ = {};
+    const bool offerUdp = udp_.open(socket_.load(), primary_);
+    if (!sendFrame(protocol::MessageType::Hello, protocol::makeHello(
+            primary_, localScreen_, offerUdp ? protocol::UdpMouseFeature : 0))) {
         return false;
     }
     const ULONGLONG deadline = GetTickCount64() + 10000;
@@ -341,11 +513,28 @@ bool Network::handshake() {
             continue;
         }
         bool remotePrimary = false;
+        std::uint8_t features = 0;
         protocol::Screen screen;
-        if (frame.type != protocol::MessageType::Hello || !protocol::parseHello(frame, remotePrimary, screen) ||
+        if (frame.type != protocol::MessageType::Hello || !protocol::parseHello(frame, remotePrimary, screen, &features) ||
             remotePrimary == primary_) {
             emitLog(L"El otro equipo usa una versión o un rol incompatible");
             return false;
+        }
+        if (!offerUdp || !(features & protocol::UdpMouseFeature)) {
+            udp_.close();
+        } else if (primary_) {
+            if (!sendFrame(protocol::MessageType::MouseSession, udp_.sessionKey())) {
+                return false;
+            }
+        } else {
+            ReceiveResult setup = ReceiveResult::Timeout;
+            while (setup == ReceiveResult::Timeout && !stopping() && GetTickCount64() < deadline) {
+                setup = receiveFrame(frame);
+            }
+            if (setup != ReceiveResult::Frame || frame.type != protocol::MessageType::MouseSession ||
+                !udp_.setSessionKey(frame.payload)) {
+                return false;
+            }
         }
         {
             std::lock_guard lock(screenMutex_);
@@ -367,6 +556,7 @@ void Network::receiveLoop() {
     ULONGLONG lastReceived = GetTickCount64();
     ULONGLONG lastPing = 0;
     while (!stopping() && connected_) {
+        udp_.probe(nowMicros());
         protocol::Frame frame;
         const ReceiveResult result = receiveFrame(frame);
         if (result == ReceiveResult::Closed) {
@@ -381,10 +571,8 @@ void Network::receiveLoop() {
             emitLog(L"Tiempo de espera agotado");
             return;
         }
-        if (now - lastPing >= 3000) {
-            if (!sendFrame(protocol::MessageType::Ping, protocol::makeTimestamp(now))) {
-                return;
-            }
+        if (now - lastPing >= 1000) {
+            queueFrame(protocol::MessageType::Ping, protocol::makeTimestamp(nowMicros()));
             lastPing = now;
         }
     }
@@ -410,6 +598,12 @@ Network::ReceiveResult Network::receiveFrame(protocol::Frame& frame) {
                 frame.payload.assign(receiveBuffer_.begin() + protocol::HeaderSize,
                                      receiveBuffer_.begin() + protocol::HeaderSize + length);
                 receiveBuffer_.erase(receiveBuffer_.begin(), receiveBuffer_.begin() + protocol::HeaderSize + length);
+                // A large clipboard or directory listing is exceptional. Retain
+                // the normal TCP buffer, not several MiB until the next session.
+                if (receiveBuffer_.capacity() > 4 * protocol::MaxFileChunkBytes &&
+                    receiveBuffer_.size() < protocol::MaxFileChunkBytes) {
+                    std::vector<std::uint8_t>(receiveBuffer_).swap(receiveBuffer_);
+                }
                 return ReceiveResult::Frame;
             }
         }
@@ -421,13 +615,24 @@ Network::ReceiveResult Network::receiveFrame(protocol::Frame& frame) {
         fd_set readers;
         FD_ZERO(&readers);
         FD_SET(socket, &readers);
-        timeval timeout{0, 500000};
+        const SOCKET datagram = connected_ ? udp_.socket() : INVALID_SOCKET;
+        if (datagram != INVALID_SOCKET) {
+            FD_SET(datagram, &readers);
+        }
+        timeval timeout{0, datagram == INVALID_SOCKET ? 500000L : 100000L};
         const int selected = select(0, &readers, nullptr, nullptr, &timeout);
         if (selected == 0) {
             return ReceiveResult::Timeout;
         }
         if (selected == SOCKET_ERROR) {
             return ReceiveResult::Closed;
+        }
+        if (datagram != INVALID_SOCKET && FD_ISSET(datagram, &readers)) {
+            receiveDatagram();
+            // Give TCP a turn even during continuous mouse movement.
+            if (!FD_ISSET(socket, &readers)) {
+                return ReceiveResult::Timeout;
+            }
         }
         std::uint8_t buffer[16384];
         const int received = recv(socket, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
@@ -442,28 +647,108 @@ Network::ReceiveResult Network::receiveFrame(protocol::Frame& frame) {
     return ReceiveResult::Closed;
 }
 
-void Network::dispatch(const protocol::Frame& frame) {
+void Network::receiveDatagram() {
+    const auto now = nowMicros();
+    const bool wasActive = udp_.active(now);
+    // After a burst, apply the newest eligible position once. Bound the drain
+    // so TCP clicks still get a turn even with a continuously readable socket.
+    std::optional<MousePosition> latest;
+    for (int i = 0; i < 64; ++i) {
+        const auto move = udp_.receive(now);
+        if (!move) {
+            break;
+        }
+        if (mouseOrder_.accept(*move)) {
+            latest = move;
+        }
+    }
+    if (latest) {
+        emitPosition(*latest);
+    }
+    if (!wasActive && udp_.active(now)) {
+        SetEvent(motionEvent_ ? motionEvent_ : queueEvent_);
+    }
+}
+
+void Network::emitPosition(const MousePosition& position) {
+    NetworkEvent event;
+    event.kind = NetworkEventKind::MouseMove;
+    event.screen = localScreen_;
+    event.x = position.x;
+    event.y = position.y;
+    emit(std::move(event));
+}
+
+void Network::afterInput() {
+    if (auto position = mouseOrder_.afterInput()) {
+        emitPosition(*position);
+    }
+}
+
+void Network::dispatch(protocol::Frame& frame) {
     NetworkEvent event;
     switch (frame.type) {
     case protocol::MessageType::Ping: {
         std::uint64_t timestamp = 0;
         if (protocol::parseTimestamp(frame, timestamp)) {
-            sendFrame(protocol::MessageType::Pong, protocol::makeTimestamp(timestamp));
+            // Echo the opaque timestamp. Only the sender needs to know its clock and units.
+            queueFrame(protocol::MessageType::Pong, protocol::makeTimestamp(timestamp));
         }
         return;
     }
-    case protocol::MessageType::Pong:
-        event.kind = NetworkEventKind::Latency;
-        if (protocol::parseTimestamp(frame, event.value)) {
-            const ULONGLONG now = GetTickCount64();
-            event.value = event.value <= now ? now - event.value : 0;
-            emit(std::move(event));
+    case protocol::MessageType::Pong: {
+        std::uint64_t timestamp = 0;
+        if (!protocol::parseTimestamp(frame, timestamp)) {
+            return;
         }
+        if (timestamp & protocol::MotionProbe) {
+            const auto sequence = timestamp & ~protocol::MotionProbe;
+            std::lock_guard lock(queueMutex_);
+            if (sequence > acknowledgedMoves_ && sequence <= sentMoves_ && sequence % MovesPerProbe == 0) {
+                acknowledgedMoves_ = sequence;
+                if (movePending_ || syncDueUs_) {
+                    SetEvent(motionEvent_ ? motionEvent_ : queueEvent_);
+                }
+            }
+            return;
+        }
+        const auto now = nowMicros();
+        if (timestamp > now) {
+            return;
+        }
+        event.kind = NetworkEventKind::Latency;
+        event.latencyUs = now - timestamp;
+        event.udpActive = udp_.active(now);
+        event.udpRttUs = event.udpActive ? udp_.rttUs() : 0;
+        event.udpPeakUs = udp_.peakUs;
+        event.udpMissed = udp_.missedProbes;
+        event.clipboardReceived = clipboardReceived_;
+        event.fileBlocks = fileBlocks_;
+        clipboardReceived_ = fileBlocks_ = 0;
+        udp_.peakUs = 0;
+        udp_.missedProbes = 0;
+        {
+            std::lock_guard lock(queueMutex_);
+            event.queueDelayUs = maxQueueDelayUs_;
+            maxQueueDelayUs_ = 0;
+        }
+        TCP_INFO_v0 info{};
+        DWORD version = 0, size = 0;
+        if (WSAIoctl(socket_.load(), SIO_TCP_INFO, &version, sizeof(version), &info, sizeof(info),
+                     &size, nullptr, nullptr) == 0 && size >= sizeof(info)) {
+            event.hasTcpInfo = true;
+            event.tcpRttUs = info.RttUs;
+            event.retransmittedBytes = info.BytesRetrans - previousRetransmitted_;
+            previousRetransmitted_ = info.BytesRetrans;
+        }
+        emit(std::move(event));
         return;
+    }
     case protocol::MessageType::Clipboard:
         if (protocol::validClipboard(frame)) {
+            ++clipboardReceived_;
             event.kind = NetworkEventKind::Clipboard;
-            event.bytes = frame.payload;
+            event.bytes = std::move(frame.payload);
             emit(std::move(event));
         }
         return;
@@ -475,29 +760,33 @@ void Network::dispatch(const protocol::Frame& frame) {
         return;
     case protocol::MessageType::FileManifest:
         if (frame.payload.size() <= protocol::MaxManifestBytes) {
+            ++clipboardReceived_;
             event.kind = NetworkEventKind::FileManifest;
-            event.bytes = frame.payload;
+            event.bytes = std::move(frame.payload);
             emit(std::move(event));
         }
         return;
     case protocol::MessageType::FileData:
         if (frame.payload.size() >= 20 && frame.payload.size() <= protocol::MaxFileChunkBytes + 20) {
+            ++fileBlocks_;
             event.kind = NetworkEventKind::FileData;
-            event.bytes = frame.payload;
+            event.bytes = std::move(frame.payload);
             emit(std::move(event));
         }
         return;
     case protocol::MessageType::FileRequest:
         if (frame.payload.size() == 24) {
+            ++fileBlocks_;
             event.kind = NetworkEventKind::FileRequest;
-            event.bytes = frame.payload;
+            event.bytes = std::move(frame.payload);
             emit(std::move(event));
         }
         return;
     case protocol::MessageType::FileCancel:
         if (frame.payload.size() == 8) {
+            discardFileFrames(frame.payload);
             event.kind = NetworkEventKind::FileCancel;
-            event.bytes = frame.payload;
+            event.bytes = std::move(frame.payload);
             emit(std::move(event));
         }
         return;
@@ -507,29 +796,37 @@ void Network::dispatch(const protocol::Frame& frame) {
 
     if (!primary_) {
         switch (frame.type) {
+        case protocol::MessageType::MousePosition: {
+            MousePosition position;
+            if (udp_.socket() != INVALID_SOCKET && position.decode(frame.payload) && mouseOrder_.accept(position)) {
+                emitPosition(position);
+            }
+            break;
+        }
         case protocol::MessageType::MouseMove:
-            if (protocol::parseMouseMove(frame, event.x, event.y)) {
-                event.kind = NetworkEventKind::MouseMove;
-                event.screen = remoteScreen();
-                emit(std::move(event));
+            if (udp_.socket() == INVALID_SOCKET && protocol::parseMouseMove(frame, event.x, event.y)) {
+                emitPosition(MousePosition{0, 0, event.x, event.y});
             }
             break;
         case protocol::MessageType::MouseButton:
             if (protocol::parseMouseButton(frame, event.button, event.down)) {
                 event.kind = NetworkEventKind::MouseButton;
                 emit(std::move(event));
+                afterInput();
             }
             break;
         case protocol::MessageType::MouseWheel:
             if (protocol::parseMouseWheel(frame, event.delta, event.extended)) {
                 event.kind = NetworkEventKind::MouseWheel;
                 emit(std::move(event));
+                afterInput();
             }
             break;
         case protocol::MessageType::Key:
             if (protocol::parseKey(frame, event.key, event.down, event.extended)) {
                 event.kind = NetworkEventKind::Key;
                 emit(std::move(event));
+                afterInput();
             }
             break;
         default:
@@ -549,11 +846,20 @@ std::vector<std::uint8_t> Network::makePacket(protocol::MessageType type, const 
     return packet;
 }
 
-void Network::queueFrame(protocol::MessageType type, const std::vector<std::uint8_t>& payload, bool fileData) {
-    Outgoing packet{type, makePacket(type, payload)};
+std::vector<std::uint8_t> Network::takeMoveLocked() {
+    movePending_ = false;
+    syncDueUs_ = 0;
+    if (udp_.socket() != INVALID_SOCKET) {
+        return makePacket(protocol::MessageType::MousePosition, position_.encode());
+    }
+    return makePacket(protocol::MessageType::MouseMove, protocol::makeMouseMove(position_.x, position_.y));
+}
+
+void Network::queueFrame(protocol::MessageType type, const std::vector<std::uint8_t>& payload) {
+    Outgoing packet{type, makePacket(type, payload), nowMicros()};
     {
         std::unique_lock lock(queueMutex_);
-        if (fileData) {
+        if (type == protocol::MessageType::FileData) {
             fileSpaceCondition_.wait(lock, [&] {
                 return stopping_ || !connected_ || fileQueue_.size() < 32;
             });
@@ -576,55 +882,111 @@ void Network::queueFrame(protocol::MessageType type, const std::vector<std::uint
                 closeSocket(socket_);
                 return;
             }
+            // A discrete input freezes the preceding position and bypasses motion pacing.
+            if (type == protocol::MessageType::MouseButton || type == protocol::MessageType::MouseWheel ||
+                type == protocol::MessageType::Key) {
+                if (movePending_ || syncDueUs_) {
+                    const auto move = takeMoveLocked();
+                    packet.bytes.insert(packet.bytes.begin(), move.begin(), move.end());
+                }
+                ++position_.epoch;
+            }
             controlQueue_.push_back(std::move(packet));
         }
     }
-    queueCondition_.notify_one();
+    SetEvent(queueEvent_);
+}
+
+void Network::scheduleMoveLocked(Outgoing& packet, std::uint64_t& delayUs) {
+    const auto now = nowMicros();
+    const auto due = movePending_ ? nextMoveUs_ : syncDueUs_;
+    if (now < due) {
+        delayUs = due - now;
+        return;
+    }
+    if (movePending_ && udp_.active(now) && udp_.sendMove(position_)) {
+        movePending_ = false;
+        nextMoveUs_ = now + MoveIntervalUs;
+        // If the last datagram was lost, repair the final position once the mouse stops.
+        syncDueUs_ = now + FinalPositionDelayUs;
+        delayUs = syncDueUs_ - now;
+        return;
+    }
+    if (sentMoves_ - acknowledgedMoves_ >= MaxUnconfirmedMoves) {
+        return;
+    }
+    packet.type = udp_.socket() != INVALID_SOCKET ? protocol::MessageType::MousePosition
+                                                  : protocol::MessageType::MouseMove;
+    packet.bytes = takeMoveLocked();
+    packet.enqueuedUs = now;
+    nextMoveUs_ = now + MoveIntervalUs;
+    if (++sentMoves_ % MovesPerProbe == 0) {
+        const auto probe = makePacket(protocol::MessageType::Ping,
+                                      protocol::makeTimestamp(protocol::MotionProbe | sentMoves_));
+        packet.bytes.insert(packet.bytes.end(), probe.begin(), probe.end());
+    }
+}
+
+void Network::motionLoop() {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    while (!stopping_) {
+        std::uint64_t delayUs = 0;
+        {
+            std::lock_guard lock(queueMutex_);
+            if (!connected_) {
+                break;
+            }
+            if (movePending_ || syncDueUs_) {
+                Outgoing packet;
+                scheduleMoveLocked(packet, delayUs);
+                if (!packet.bytes.empty()) {
+                    // TCP fallback and final positions stay ordered with clicks.
+                    controlQueue_.push_back(std::move(packet));
+                    SetEvent(queueEvent_);
+                }
+            }
+        }
+        waitForWork(motionEvent_, timer, delayUs);
+    }
+    if (timer) {
+        CloseHandle(timer);
+    }
 }
 
 void Network::sendLoop() {
+    HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     while (!stopping_) {
         Outgoing packet;
-        bool mouse = false;
         bool file = false;
+        std::uint64_t delayUs = 0;
         {
-            std::unique_lock lock(queueMutex_);
-            queueCondition_.wait(lock, [&] {
-                return stopping_ || !controlQueue_.empty() || mouseQueued_ || !fileQueue_.empty();
-            });
-            if (stopping_) {
-                return;
-            }
-            if (!connected_) {
-                controlQueue_.clear();
-                fileQueue_.clear();
-                mouseQueued_ = false;
-                mousePacket_.bytes.clear();
-                continue;
-            }
-            if (!controlQueue_.empty()) {
+            std::lock_guard lock(queueMutex_);
+            if (connected_ && !controlQueue_.empty()) {
                 packet = std::move(controlQueue_.front());
                 controlQueue_.pop_front();
-            } else if (mouseQueued_) {
-                packet = std::move(mousePacket_);
-                mouseQueued_ = false;
-                mouse = true;
-            } else {
+                maxQueueDelayUs_ = std::max(maxQueueDelayUs_, nowMicros() - packet.enqueuedUs);
+            } else if (connected_ && !motionEvent_ && (movePending_ || syncDueUs_)) {
+                scheduleMoveLocked(packet, delayUs);
+            }
+            if (connected_ && packet.bytes.empty() && !fileQueue_.empty()) {
                 packet = std::move(fileQueue_.front());
                 fileQueue_.pop_front();
                 file = true;
             }
+        }
+        if (packet.bytes.empty()) {
+            waitForWork(queueEvent_, timer, delayUs);
+            continue;
         }
         if (file) {
             fileSpaceCondition_.notify_all();
         }
         if (!sendBytes(packet.bytes.data(), packet.bytes.size())) {
             clearOutgoing();
-            continue;
         }
-        if (mouse) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(4));
-        }
+    }
+    if (timer) {
+        CloseHandle(timer);
     }
 }
 
@@ -633,8 +995,11 @@ void Network::clearOutgoing() {
         std::lock_guard lock(queueMutex_);
         controlQueue_.clear();
         fileQueue_.clear();
-        mousePacket_.bytes.clear();
-        mouseQueued_ = false;
+        movePending_ = false;
+        position_ = {};
+        nextMoveUs_ = syncDueUs_ = 0;
+        sentMoves_ = acknowledgedMoves_ = 0;
+        maxQueueDelayUs_ = 0;
     }
     fileSpaceCondition_.notify_all();
 }
@@ -655,6 +1020,8 @@ bool Network::sendBytes(const void* data, std::size_t size) {
         const int chunk = static_cast<int>(std::min<std::size_t>(size, 65536));
         const int sent = send(socket, cursor, chunk, 0);
         if (sent <= 0) {
+            // A partial frame cannot be resumed. Wake the reader so it can reconnect.
+            shutdown(socket, SD_BOTH);
             return false;
         }
         cursor += sent;

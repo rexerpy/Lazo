@@ -16,6 +16,7 @@
 #define IDC_CONTROL_STATE 1011
 #define IDC_LATENCY 1012
 #define IDC_LOG 1013
+#define IDC_IPV6 1014
 
 #define ID_TRAY_OPEN 1101
 #define ID_TRAY_EXIT 1102

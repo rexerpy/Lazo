@@ -5,11 +5,12 @@
 #include "FileTransfer.h"
 #include "Input.h"
 #include "Network.h"
+#include "RemoteInput.h"
 
+#include <chrono>
 #include <deque>
-#include <map>
 #include <memory>
-#include <set>
+#include <mutex>
 #include <string>
 
 #include <windows.h>
@@ -25,6 +26,13 @@ public:
     int run(int showCommand);
 
 private:
+    struct WindowEvent {
+        NetworkEvent event;
+        RemoteInput::Metrics input;
+        SYSTEMTIME time{};
+        std::chrono::steady_clock::time_point received{};
+    };
+
     static LRESULT CALLBACK windowProcedure(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
     LRESULT handleMessage(UINT message, WPARAM wParam, LPARAM lParam);
     void createControls();
@@ -37,12 +45,13 @@ private:
     void shutdown();
     void onNetwork(NetworkEvent event);
     void onFile(FileEvent event);
-    void handleNetwork(const NetworkEvent& event);
+    void handleNetwork(const WindowEvent& pending);
+    void updateLatency(const WindowEvent& pending);
+    void saveLatencyReport();
     void handleFile(const FileEvent& event);
     void showTrayMenu();
     void addTrayIcon();
     void setRemoteState(bool active);
-    void releaseRemoteInputs();
     int px(int value) const;
     HFONT font(int kind) const;
     void drawButton(const DRAWITEMSTRUCT& item);
@@ -53,6 +62,7 @@ private:
     Config config_;
     std::shared_ptr<Network> network_;
     std::unique_ptr<Input> input_;
+    std::unique_ptr<RemoteInput> remoteInput_;
     std::unique_ptr<Clipboard> clipboard_;
     std::shared_ptr<FileTransfer> files_;
     bool running_ = false;
@@ -64,9 +74,12 @@ private:
     std::wstring statusText_ = L"Listo para iniciar";
     std::wstring fileText_ = L"Sin transferencia activa";
     std::wstring latencyText_ = L"Ping: —";
+    std::deque<std::uint64_t> latencySamples_;
+    std::deque<std::string> latencyReport_;
+    std::mutex networkEventsMutex_;
+    std::deque<WindowEvent> networkEvents_;
+    std::deque<FileEvent> fileEvents_;
     std::deque<std::wstring> logs_;
-    std::map<std::uint32_t, bool> remoteKeys_;
-    std::set<std::uint8_t> remoteButtons_;
 
     HWND headerStatus_ = nullptr;
     HWND headerTitle_ = nullptr;
@@ -76,6 +89,7 @@ private:
     HWND leftButton_ = nullptr;
     HWND rightButton_ = nullptr;
     HWND locationLabel_ = nullptr;
+    HWND ipv6Check_ = nullptr;
     HWND addressEdit_ = nullptr;
     HWND portEdit_ = nullptr;
     HWND startButton_ = nullptr;

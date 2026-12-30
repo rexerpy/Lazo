@@ -1,60 +1,114 @@
 #include "Input.h"
 
 #include <algorithm>
-#include <vector>
 
 namespace lazo {
+namespace {
 
-Input* Input::instance_ = nullptr;
+constexpr UINT ReturnMessage = WM_APP + 1;
+
+}
+
+thread_local Input* Input::instance_ = nullptr;
 
 Input::Input(Network& network, StateHandler stateHandler)
-    : network_(network), stateHandler_(std::move(stateHandler)) {
-    instance_ = this;
-}
+    : network_(network), stateHandler_(std::move(stateHandler)) {}
 
 Input::~Input() {
     stop();
-    instance_ = nullptr;
 }
 
-bool Input::start(HWND window, bool secondaryRight, std::wstring& error) {
+bool Input::start(bool secondaryRight, std::wstring& error) {
+    if (thread_.joinable()) {
+        return true;
+    }
     secondaryRight_ = secondaryRight;
-    rawWindow_ = window;
-    RAWINPUTDEVICE rawDevice{};
-    rawDevice.usUsagePage = 1;
-    rawDevice.usUsage = 2;
-    rawDevice.dwFlags = RIDEV_INPUTSINK;
-    rawDevice.hwndTarget = rawWindow_;
-    if (!RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice))) {
-        rawWindow_ = nullptr;
-        error = L"No se pudo capturar Raw Input";
+    std::promise<std::wstring> ready;
+    auto result = ready.get_future();
+    try {
+        thread_ = std::thread(&Input::captureLoop, this, std::move(ready));
+    } catch (const std::system_error&) {
+        error = L"No se pudo iniciar el hilo de captura";
         return false;
     }
-    const HINSTANCE module = GetModuleHandleW(nullptr);
-    mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, mouseProcedure, module, 0);
-    if (!mouseHook_) {
-        rawDevice.dwFlags = RIDEV_REMOVE;
-        rawDevice.hwndTarget = nullptr;
-        RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice));
-        rawWindow_ = nullptr;
-        error = L"No se pudo capturar el mouse";
-        return false;
-    }
-    keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProcedure, module, 0);
-    if (!keyboardHook_) {
-        UnhookWindowsHookEx(mouseHook_);
-        mouseHook_ = nullptr;
-        rawDevice.dwFlags = RIDEV_REMOVE;
-        rawDevice.hwndTarget = nullptr;
-        RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice));
-        rawWindow_ = nullptr;
-        error = L"No se pudo capturar el teclado";
+    error = result.get();
+    if (!error.empty()) {
+        thread_.join();
         return false;
     }
     return true;
 }
 
 void Input::stop() {
+    if (thread_.joinable()) {
+        PostThreadMessageW(threadId_, WM_QUIT, 0, 0);
+        thread_.join();
+    }
+}
+
+void Input::requestReturn() {
+    if (thread_.joinable()) {
+        PostThreadMessageW(threadId_, ReturnMessage, 0, 0);
+    }
+}
+
+void Input::captureLoop(std::promise<std::wstring> ready) {
+    // Low-level hooks run on the installing thread. Keep its queue independent of UI/OLE.
+    threadId_ = GetCurrentThreadId();
+    HWND window = CreateWindowExW(0, L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                  nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!window) {
+        ready.set_value(L"No se pudo crear la ventana de captura");
+        return;
+    }
+    instance_ = this;
+    std::wstring error;
+    if (install(window, error)) {
+        ready.set_value(L"");
+        MSG message{};
+        while (GetMessageW(&message, nullptr, 0, 0) > 0) {
+            if (!message.hwnd && message.message == ReturnMessage) {
+                returnToLocal();
+            } else if (message.hwnd == window && message.message == WM_INPUT) {
+                rawInput(reinterpret_cast<HRAWINPUT>(message.lParam));
+                DefWindowProcW(window, message.message, message.wParam, message.lParam);
+            } else {
+                DispatchMessageW(&message);
+            }
+        }
+    } else {
+        ready.set_value(std::move(error));
+    }
+    uninstall();
+    instance_ = nullptr;
+    DestroyWindow(window);
+}
+
+bool Input::install(HWND window, std::wstring& error) {
+    RAWINPUTDEVICE rawDevice{};
+    rawDevice.usUsagePage = 1;
+    rawDevice.usUsage = 2;
+    rawDevice.dwFlags = RIDEV_INPUTSINK;
+    rawDevice.hwndTarget = window;
+    if (!RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice))) {
+        error = L"No se pudo capturar Raw Input";
+        return false;
+    }
+    const HINSTANCE module = GetModuleHandleW(nullptr);
+    mouseHook_ = SetWindowsHookExW(WH_MOUSE_LL, mouseProcedure, module, 0);
+    if (!mouseHook_) {
+        error = L"No se pudo capturar el mouse";
+        return false;
+    }
+    keyboardHook_ = SetWindowsHookExW(WH_KEYBOARD_LL, keyboardProcedure, module, 0);
+    if (!keyboardHook_) {
+        error = L"No se pudo capturar el teclado";
+        return false;
+    }
+    return true;
+}
+
+void Input::uninstall() {
     returnToLocal();
     if (mouseHook_) {
         UnhookWindowsHookEx(mouseHook_);
@@ -64,14 +118,8 @@ void Input::stop() {
         UnhookWindowsHookEx(keyboardHook_);
         keyboardHook_ = nullptr;
     }
-    if (rawWindow_) {
-        RAWINPUTDEVICE rawDevice{};
-        rawDevice.usUsagePage = 1;
-        rawDevice.usUsage = 2;
-        rawDevice.dwFlags = RIDEV_REMOVE;
-        RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice));
-        rawWindow_ = nullptr;
-    }
+    RAWINPUTDEVICE rawDevice{1, 2, RIDEV_REMOVE, nullptr};
+    RegisterRawInputDevices(&rawDevice, 1, sizeof(rawDevice));
 }
 
 void Input::returnToLocal() {
@@ -110,6 +158,9 @@ LRESULT CALLBACK Input::keyboardProcedure(int code, WPARAM wParam, LPARAM lParam
 }
 
 LRESULT Input::mouseMessage(WPARAM message, const MSLLHOOKSTRUCT& data) {
+    if (remote_ && !network_.connected()) {
+        returnToLocal();
+    }
     if (remote_ && (data.flags & LLMHF_INJECTED) != 0) {
         return CallNextHookEx(nullptr, HC_ACTION, message, reinterpret_cast<LPARAM>(&data));
     }
@@ -127,7 +178,7 @@ LRESULT Input::mouseMessage(WPARAM message, const MSLLHOOKSTRUCT& data) {
 
     switch (message) {
     case WM_MOUSEMOVE:
-        SetCursorPos(anchor_.x, anchor_.y);
+        // Returning 1 keeps the local pointer in place. WM_INPUT provides the deltas.
         break;
     case WM_LBUTTONDOWN:
     case WM_LBUTTONUP:
@@ -181,6 +232,9 @@ LRESULT Input::mouseMessage(WPARAM message, const MSLLHOOKSTRUCT& data) {
 }
 
 LRESULT Input::keyboardMessage(WPARAM message, const KBDLLHOOKSTRUCT& data) {
+    if (remote_ && !network_.connected()) {
+        returnToLocal();
+    }
     if ((data.flags & LLKHF_INJECTED) != 0) {
         return CallNextHookEx(nullptr, HC_ACTION, message, reinterpret_cast<LPARAM>(&data));
     }
@@ -207,19 +261,14 @@ void Input::rawInput(HRAWINPUT input) {
     if (!remote_) {
         return;
     }
-    UINT size = 0;
-    if (GetRawInputData(input, RID_INPUT, nullptr, &size, sizeof(RAWINPUTHEADER)) != 0 || size == 0 || size > 4096) {
+    RAWINPUT raw{};
+    UINT size = sizeof(raw);
+    const UINT copied = GetRawInputData(input, RID_INPUT, &raw, &size, sizeof(RAWINPUTHEADER));
+    if (copied == static_cast<UINT>(-1) || copied < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) ||
+        raw.header.dwType != RIM_TYPEMOUSE) {
         return;
     }
-    std::vector<std::uint8_t> buffer(size);
-    if (GetRawInputData(input, RID_INPUT, buffer.data(), &size, sizeof(RAWINPUTHEADER)) != size) {
-        return;
-    }
-    const auto* raw = reinterpret_cast<const RAWINPUT*>(buffer.data());
-    if (raw->header.dwType != RIM_TYPEMOUSE) {
-        return;
-    }
-    const RAWMOUSE& mouse = raw->data.mouse;
+    const RAWMOUSE& mouse = raw.data.mouse;
     if ((mouse.usFlags & MOUSE_MOVE_ABSOLUTE) != 0) {
         return;
     }
@@ -235,8 +284,13 @@ void Input::rawInput(HRAWINPUT input) {
         returnToLocal();
         return;
     }
-    remoteX_ = static_cast<std::int32_t>(std::clamp(nextX, static_cast<std::int64_t>(screen.left), remoteRight));
-    remoteY_ = std::clamp(remoteY_ + deltaY, screen.top, screen.top + screen.height - 1);
+    const auto x = static_cast<std::int32_t>(std::clamp(nextX, static_cast<std::int64_t>(screen.left), remoteRight));
+    const auto y = std::clamp(remoteY_ + deltaY, screen.top, screen.top + screen.height - 1);
+    if (x == remoteX_ && y == remoteY_) {
+        return;
+    }
+    remoteX_ = x;
+    remoteY_ = y;
     network_.sendMouseMove(remoteX_, remoteY_);
 }
 
@@ -276,9 +330,12 @@ void Input::releasePressedInputs() {
 }
 
 bool Input::hotkeyPressed(std::uint32_t key, bool down) const {
+    // Suppressed modifier presses may not appear in Windows' asynchronous key state.
     return down && key == VK_ESCAPE &&
-           (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0 &&
-           (GetAsyncKeyState(VK_MENU) & 0x8000) != 0;
+           (pressedKeys_.count(VK_LCONTROL) || pressedKeys_.count(VK_RCONTROL) ||
+            (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) &&
+           (pressedKeys_.count(VK_LMENU) || pressedKeys_.count(VK_RMENU) ||
+            (GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
 }
 
 bool Input::injectMouseMove(const protocol::Screen& screen, std::int32_t x, std::int32_t y) {

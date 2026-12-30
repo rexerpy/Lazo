@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Protocol.h"
+#include "UdpMouse.h"
 
 #include <atomic>
 #include <condition_variable>
@@ -42,7 +43,17 @@ struct NetworkEvent {
     std::int32_t y = 0;
     std::int32_t delta = 0;
     std::uint32_t key = 0;
-    std::uint64_t value = 0;
+    std::uint64_t latencyUs = 0;
+    std::uint64_t queueDelayUs = 0;
+    std::uint32_t tcpRttUs = 0;
+    std::uint32_t retransmittedBytes = 0;
+    bool hasTcpInfo = false;
+    bool udpActive = false;
+    std::uint64_t udpRttUs = 0;
+    std::uint64_t udpPeakUs = 0;
+    unsigned udpMissed = 0;
+    unsigned clipboardReceived = 0;
+    unsigned fileBlocks = 0;
     std::uint8_t button = 0;
     bool down = false;
     bool extended = false;
@@ -53,7 +64,7 @@ class Network {
 public:
     using EventHandler = std::function<void(NetworkEvent)>;
 
-    Network(bool primary, std::wstring address, std::uint16_t port, EventHandler handler);
+    Network(bool primary, std::wstring address, std::uint16_t port, EventHandler handler, bool listenIPv6 = false);
     ~Network();
 
     Network(const Network&) = delete;
@@ -90,14 +101,22 @@ private:
     bool handshake();
     void receiveLoop();
     ReceiveResult receiveFrame(protocol::Frame& frame);
-    void dispatch(const protocol::Frame& frame);
+    void dispatch(protocol::Frame& frame);
+    void receiveDatagram();
+    void emitPosition(const MousePosition& position);
+    void afterInput();
     struct Outgoing {
         protocol::MessageType type = protocol::MessageType::Hello;
         std::vector<std::uint8_t> bytes;
+        std::uint64_t enqueuedUs = 0;
     };
 
     static std::vector<std::uint8_t> makePacket(protocol::MessageType type, const std::vector<std::uint8_t>& payload);
-    void queueFrame(protocol::MessageType type, const std::vector<std::uint8_t>& payload = {}, bool fileData = false);
+    void queueFrame(protocol::MessageType type, const std::vector<std::uint8_t>& payload = {});
+    void discardFileFrames(const std::vector<std::uint8_t>& id);
+    std::vector<std::uint8_t> takeMoveLocked();
+    void scheduleMoveLocked(Outgoing& packet, std::uint64_t& delayUs);
+    void motionLoop();
     void sendLoop();
     void clearOutgoing();
     bool sendFrame(protocol::MessageType type, const std::vector<std::uint8_t>& payload = {});
@@ -111,6 +130,7 @@ private:
     bool stopping() const;
 
     bool primary_;
+    bool listenIPv6_;
     std::wstring address_;
     std::uint16_t port_;
     EventHandler handler_;
@@ -122,13 +142,25 @@ private:
     std::thread sendThread_;
     mutable std::mutex sendMutex_;
     std::mutex queueMutex_;
-    std::condition_variable queueCondition_;
+    HANDLE queueEvent_ = nullptr;
+    HANDLE motionEvent_ = nullptr;
     std::condition_variable fileSpaceCondition_;
     std::deque<Outgoing> controlQueue_;
     std::deque<Outgoing> fileQueue_;
-    Outgoing mousePacket_;
-    bool mouseQueued_ = false;
+    bool movePending_ = false;
+    MousePosition position_;
+    std::uint64_t nextMoveUs_ = 0;
+    std::uint64_t syncDueUs_ = 0;
+    UdpMouse udp_;
+    MouseOrder mouseOrder_;
+    std::uint64_t sentMoves_ = 0;
+    std::uint64_t acknowledgedMoves_ = 0;
+    std::uint64_t maxQueueDelayUs_ = 0;
+    std::uint32_t previousRetransmitted_ = 0;
+    unsigned clipboardReceived_ = 0;
+    unsigned fileBlocks_ = 0;
     std::vector<std::uint8_t> receiveBuffer_;
+    protocol::Screen localScreen_;
     mutable std::mutex screenMutex_;
     protocol::Screen remoteScreen_;
 };

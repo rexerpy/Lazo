@@ -10,7 +10,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -22,6 +21,7 @@ namespace lazo {
 enum class FileEventKind {
     Status,
     Files,
+    Expired,
     Log,
 };
 
@@ -29,6 +29,7 @@ struct FileEvent {
     FileEventKind kind = FileEventKind::Status;
     std::wstring text;
     std::shared_ptr<IDataObject> object;
+    std::uint64_t id = 0;
     int progress = 0;
 };
 
@@ -47,6 +48,9 @@ public:
     ~FileTransfer();
 
     void share(std::vector<std::wstring> paths);
+    void discardLocal();
+    void discardRemote(std::uint64_t id);
+    bool available(std::uint64_t id) const;
     void handle(const NetworkEvent& event);
     bool requestChunk(std::uint64_t id, std::uint32_t index, std::uint64_t offset,
                       std::uint32_t length, std::vector<std::uint8_t>& data);
@@ -76,14 +80,16 @@ private:
     bool sendOffer(const Pending& pending);
     bool collect(const std::vector<std::wstring>& paths, std::uint64_t generation,
                  std::vector<Entry>& entries, std::uint64_t& total);
-    bool collectEntry(const std::filesystem::path& source, const std::wstring& relative,
+    bool collectEntry(const std::filesystem::path& source, const std::wstring& relative, std::uint64_t generation,
                       std::vector<Entry>& entries, std::uint64_t& total);
     void receiveManifest(const std::vector<std::uint8_t>& bytes);
     void receiveData(const std::vector<std::uint8_t>& bytes);
     void receiveRequest(const std::vector<std::uint8_t>& bytes);
     void cancel(std::uint64_t id);
     std::shared_ptr<Offer> currentOffer();
-    std::shared_ptr<IDataObject> createDataObject(std::uint64_t id, const std::vector<Entry>& entries);
+    std::shared_ptr<IDataObject> createDataObject(std::uint64_t id, std::vector<Entry> entries);
+    void dropRequests(std::uint64_t id);
+    bool invalidateRemote(std::uint64_t id);
     void emit(FileEvent event);
     void status(const std::wstring& text, int progress = 0);
     void log(const std::wstring& text);
@@ -99,6 +105,7 @@ private:
     std::mutex requestMutex_;
     std::condition_variable requestCondition_;
     std::deque<Request> requests_;
+    bool closeSource_ = false;
     std::mutex offerMutex_;
     std::shared_ptr<Offer> offer_;
     std::atomic<bool> stopping_{false};
@@ -115,7 +122,6 @@ private:
     std::vector<std::uint8_t> response_;
     bool responseReady_ = false;
     bool responseFailed_ = false;
-    std::set<std::uint64_t> canceledOffers_;
 };
 
 }

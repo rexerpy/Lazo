@@ -102,11 +102,11 @@ bool Reader::done() const {
     return offset_ == data_.size();
 }
 
-std::vector<std::uint8_t> makeHello(bool primary, const Screen& screen) {
+std::vector<std::uint8_t> makeHello(bool primary, const Screen& screen, std::uint8_t features) {
     Writer writer;
     writer.u16(Version);
     writer.u8(primary ? 1 : 2);
-    writer.u8(0);
+    writer.u8(features);
     writer.i32(screen.left);
     writer.i32(screen.top);
     writer.i32(screen.width);
@@ -114,7 +114,7 @@ std::vector<std::uint8_t> makeHello(bool primary, const Screen& screen) {
     return writer.data();
 }
 
-bool parseHello(const Frame& frame, bool& primary, Screen& screen) {
+bool parseHello(const Frame& frame, bool& primary, Screen& screen, std::uint8_t* features) {
     Reader reader(frame.payload);
     std::uint16_t version = 0;
     std::uint8_t role = 0;
@@ -128,6 +128,9 @@ bool parseHello(const Frame& frame, bool& primary, Screen& screen) {
         return false;
     }
     primary = role == 1;
+    if (features) {
+        *features = reserved;
+    }
     return true;
 }
 

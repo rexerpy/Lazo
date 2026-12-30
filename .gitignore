@@ -1,4 +1,6 @@
 build/
+tests/
+docs/
 .vs/
 .vscode/
 *.exe
@@ -8,5 +10,6 @@ build/
 *.suo
 *.user
 lazo_native.ini
+lazo_latencia.csv
 Thumbs.db
 Desktop.ini
